@@ -37,6 +37,8 @@ let MODS = false; // the call in progress reads module purchases and gold trades
 let COMKEYS = false; // lab (tcomk): knights: the estimate carries commodity keys (paper, cloth, coin), split by city production, so it sums to the hand count
 let JOINT = false; // lab (tjoint): knights: commodities fitted jointly with the resources (reconcileJoint)
 let FIXW = false; // lab (twg): wagons' unlogged grain for extra movement, charged from the hand count
+let GIFTW = false; // lab (tgift): a chosen card (a gift or a Master Merchant pick) is weighted by how many of it the hand holds, squared, not in proportion
+let GRAINLOG = false; // lab (tgr): wagons' logged grain for extra moves ("moves their Wagon (paid 1 Wheat for extra moves ...)")
 let FIX = false; // lab (tfix): the audit's fixes (lab/research/modport/trackaudit.mjs): events' card gifts and road repairs, bridges, trade monopoly, commodity share of gifts
 const FIX_BUY = [
   [new RegExp(`^repairs ${t('{a:road}')}$`), { wood: 1, brick: 1 }], // events
@@ -96,6 +98,15 @@ function mixOf(view, q) {
   return mix;
 }
 
+/** n cards chosen from h: a giver parts with what they hold most of (count squared); a taker (Master Merchant) does the same, for lack of better. */
+function takeChosen(h, n, fallbackMix, giving) {
+  const tot = total(h);
+  if (tot <= 1e-9) return takeProportional(h, n, fallbackMix);
+  const wt = Object.fromEntries(RES.map((r) => [r, (h[r] || 0) ** 2])), tw = RES.reduce((t, r) => t + wt[r], 0), out = {};
+  const k = Math.min(n, tot);
+  for (const r of RES) out[r] = Math.min(h[r] || 0, (k * wt[r]) / tw);
+  return out;
+}
 function takeProportional(h, n, fallbackMix) {
   const tot = total(h);
   const out = {};
@@ -173,6 +184,10 @@ function apply(mem, view, me, e) {
   const H = (s) => (mem.hands[s] = mem.hands[s] || Object.fromEntries(RES.map((r) => [r, 0])));
   const nameToSeat = (nm) => view.players.findIndex((p) => p.name === nm);
   let m;
+  if (GRAINLOG && (m = /^moves their .+\(paid (\d+) (.+?) for extra moves/.exec(rest)) && RES_NAME.get(m[2].toLowerCase())) {
+    const c = { [RES_NAME.get(m[2].toLowerCase())]: Number(m[1]) };
+    pay(H(q), c); bankFlow(mem, c, 1);
+  }
   if (FIX) {
     if (FIXW && /^moves their /.test(rest) && q !== me) { mem.wagonMoves = mem.wagonMoves || {}; mem.wagonMoves[q] = (mem.wagonMoves[q] || 0) + 1; }
     for (const [re, cost] of FIX_BUY) if (re.test(rest)) { pay(H(q), cost); bankFlow(mem, cost, 1); return; }
@@ -183,7 +198,7 @@ function apply(mem, view, me, e) {
       if (from === me || to === me) { for (let i = 0; i < k; i++) mem.mySteals.push({ thief: to, victim: from }); return; }
       const cs = COM && mem.coms ? mem.coms[from] || 0 : 0, rs = total(H(from)), kc = cs > 0 ? Math.min(cs, (k * cs) / (cs + rs)) : 0;
       if (kc > 0) { mem.coms[from] = cs - kc; mem.coms[to] = (mem.coms[to] || 0) + kc; }
-      const card = takeProportional(H(from), k - kc, mixOf(view, from));
+      const card = GIFTW ? takeChosen(H(from), k - kc, mixOf(view, from), m[1] === 'gives') : takeProportional(H(from), k - kc, mixOf(view, from));
       add(H(from), card, -1); add(H(to), card);
       return;
     }
@@ -631,10 +646,12 @@ export function trackHands(view, me, opts = {}) {
   COM = !!opts.com && !!(view.config && view.config.modules && view.config.modules.knights); // knights only
   MODS = !!opts.mods;
   FIX = !!opts.fix;
+  GIFTW = !!opts.gift;
+  GRAINLOG = !!opts.grainLog;
   FIXW = !!opts.fixWagon;
   JOINT = !!opts.joint;
   COMKEYS = !!opts.comKeys;
-  try { const out = trackRun(view, me); if (COM && COMKEYS) comKeys(view, me, out); return out; } finally { COM = false; MODS = false; FIX = false; FIXW = false; JOINT = false; COMKEYS = false; }
+  try { const out = trackRun(view, me); if (COM && COMKEYS) comKeys(view, me, out); return out; } finally { COM = false; MODS = false; FIX = false; FIXW = false; JOINT = false; COMKEYS = false; GIFTW = false; GRAINLOG = false; }
 }
 function trackRun(view, me) {
   const key = keyOf(view, me);

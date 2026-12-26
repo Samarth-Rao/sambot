@@ -138,7 +138,7 @@ function makeBot(opts, w) {
 
 function prepare(view, p, peek, opts = {}) {
   const w = { ...view, you: p, est: {}, hidden: {} };
-  w.est = peek ? Object.fromEntries(Object.entries(peek).filter(([q]) => Number(q) !== p).map(([q, h]) => [q, { ...h }])) : trackHands(view, p, { com: opts.trackCom ?? !!TRACK_COM, mods: opts.trackMods ?? !!TRACK_MODS, fix: opts.trackFix ?? !!TRACK_FIX, fixWagon: opts.trackFixWagon === true, joint: opts.trackJoint === true, comKeys: opts.trackComKeys === true }); // lab: trackCom counts knights' commodities apart from resources; trackMods reads module purchases and gold trades
+  w.est = peek ? Object.fromEntries(Object.entries(peek).filter(([q]) => Number(q) !== p).map(([q, h]) => [q, { ...h }])) : trackHands(view, p, { com: opts.trackCom ?? !!TRACK_COM, mods: opts.trackMods ?? !!TRACK_MODS, fix: opts.trackFix ?? !!TRACK_FIX, grainLog: opts.trackGrainLog === true, fixWagon: opts.trackFixWagon === true, joint: opts.trackJoint === true, comKeys: opts.trackComKeys === true }); // lab: trackCom counts knights' commodities apart from resources; trackMods reads module purchases and gold trades
   w.hidden = hiddenVp(w, p, 1, idleTurns(view, p), opts.hvCal ? HV_CAL : null);
   w.hand = { ...(view.hand || {}) };
   w.rates0 = view.rates || null; // the engine's rates, module adjustments included

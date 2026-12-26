@@ -125,10 +125,26 @@ export const ROOT_FKMODS = 1;
 // PH_SHIP (256): seafarers forecast settles by ship and counts the island bonus. Paired vs 3 hard bots on the islands
 // map: +4.1 ±3.2 (800 boards, offers on in both arms), +2.2 ±2.2 (1,600 fresh boards); fog +0.1 ±1.6 (800).
 export const ROOT_PH = 256;
+// The root corrections (ROOT_TERMS, resid) in knights games, where the forecast has no knights: paired vs 3 hard bots
+// +4.9 ±3.4 (800 boards), +2.0 ±2.4 (1,600 fresh); vs SamBot + 2 hard +1.4 ±3.3 (800). Events +-1.3, fishing +1.5,
+// rivers -1.5 (800 each, null): not there. Empty set = off (lab: rs0 / rs1).
+const RESID_MODULES = new Set(['knights']);
+// Consistency fixes per scenario, on top of ROOT_PH: explorers (the full map) gets no phantom action-card deck or
+// card features (PH_DECK, PH_DEV), no road features without awards (PH_ROAD), its harbors and 2-ore cities (PH_EXH)
+// and blocked spots and edges (PH_BLOCK). Paired vs 3 hard bots +4.3 ±4.1 (800), +4.5 ±2.9 (1,600 fresh); vs SamBot
+// + 2 hard +0.8 ±4.4 (600). Lairs: vs 3 hard +14.6 ±4.2 (800), +11.5 ±5.8 (400 fresh); vs SamBot + 2 hard +9.8 ±6.1 (400).
+// Land Ho: vs 3 hard +18.3 ±4.5 (600), +19.0 ±6.1 (300 fresh); vs SamBot + 2 hard +19.3 ±6.7 (300).
+const PH_SCENARIO = { 'explorers:full': 2 | 4 | 8 | 16 | 32, 'explorers:lairs': 2 | 4 | 8 | 16 | 32, 'explorers:landHo': 2 | 4 | 8 | 16 | 32 };
+function rootPh(w) {
+  const m = (w && w.config && w.config.modules) || {};
+  let ph = ROOT_PH;
+  if (m.explorers === true) ph |= PH_SCENARIO[`explorers:${m.exScenario || 'full'}`] || 0;
+  return ph;
+}
 export function modCaps(w) {
   const ids = moduleIds(w);
   const winTurn = !ids.some((id) => MODPORT_NO_WINTURN.has(id.split(':')[0]));
-  return { offers: true, steal: true, winTurn, fk: !!ROOT_FKMODS && fkModulesOk(w) };
+  return { offers: true, steal: true, winTurn, fk: !!ROOT_FKMODS && fkModulesOk(w), resid: ids.length > 0 && ids.every((id) => RESID_MODULES.has(id)) };
 }
 /** Whether the knight forecast may run in this module game (lab: opts.fkMods). */
 export function fkModulesOk(w) {
@@ -161,11 +177,11 @@ export function nextOptions(opts, w, temperature) {
     book: opts.book === false ? null : opts.book || (next.openw !== undefined && bookHere(next, w) ? OPENING_BOOK : null), // opening book model: { first, second } of { top, terms } (setupByFinal); none = the recipe's own blend
     fkMods, // the knight forecast in module games that have the base game's cards, robber and awards (forecast.js fkModel; modCaps; lab: fkx)
     relFix: opts.relfix ?? ROOT_RELFIX, // 5-8 players' turn order in the features (features.js, kernel.js; lab: rfN)
-    ph: opts.ph ?? (port ? ROOT_PH : 0), // module consistency fixes, a bit per fix (features.js, forecast.js PH_*): ROOT_PH in module games; lab phN replaces it
+    ph: opts.ph ?? (port ? rootPh(w) : 0), // module consistency fixes, a bit per fix (features.js, forecast.js PH_*): ROOT_PH in module games; lab phN replaces it
     fkRob: opts.fkRob ?? next.fkRob ?? 0, // who the forecast's robber treats as leader (forecast.js fkModel; lab: rblN)
     fkForecast: opts.fk === true ? 1 : opts.fk !== undefined ? Number(opts.fk) || 0 : next.fk || (fkMods ? NEXT.fk : 0), // 1: the forecast plays knights, moves the robber and Largest Army; 2: also the other action cards (forecast.js fkModel; lab: fk, fk2, nofk)
     devBias: opts.devbias ?? next.devbias ?? 0, // added to buying an action card in the forecast move choice (win probability; 0 = off)
-    resid: opts.resid ?? (next.fk ? ROOT_RESID : 0), // scale of the root corrections (ROOT_TERMS); on where the knight forecast is on: they were fitted on that bot
+    resid: opts.resid ?? (next.fk || (port && port.resid) ? ROOT_RESID : 0), // scale of the root corrections (ROOT_TERMS); on where the knight forecast is on: they were fitted on that bot
     residCap: opts.residcap ?? ROOT_CAP, // the most they may move one move's score (win probability)
     winOffer: opts.winoffer ?? (next.fk || (port && port.offers) ? ROOT_WINOFFER : 0), // offers per turn of a player trade that completes a winning line this turn (index.js winOffer; 0 = off)
     selfOffer: opts.selfoffer ?? (next.fk || (port && port.offers) ? ROOT_SELFOFFER : 0), // default mode: offers a turn, screened ones first, then the best for me alone (index.js bestOffer; 0 = the persona's one screened offer)
