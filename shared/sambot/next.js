@@ -134,11 +134,16 @@ const RESID_MODULES = new Set(['knights']);
 // and blocked spots and edges (PH_BLOCK). Paired vs 3 hard bots +4.3 ±4.1 (800), +4.5 ±2.9 (1,600 fresh); vs SamBot
 // + 2 hard +0.8 ±4.4 (600). Lairs: vs 3 hard +14.6 ±4.2 (800), +11.5 ±5.8 (400 fresh); vs SamBot + 2 hard +9.8 ±6.1 (400).
 // Land Ho: vs 3 hard +18.3 ±4.5 (600), +19.0 ±6.1 (300 fresh); vs SamBot + 2 hard +19.3 ±6.7 (300).
+// Raids (no other module): the same without PH_EXH. Vs 3 hard +6.5 ±4.7 (600), +2.5 ±3.7 (1,000 fresh), pooled +4.0 ±2.9;
+// vs SamBot + 2 hard +1.3 ±4.6 (600).
+const PH_RAIDS = 2 | 4 | 8 | 32;
 const PH_SCENARIO = { 'explorers:full': 2 | 4 | 8 | 16 | 32, 'explorers:lairs': 2 | 4 | 8 | 16 | 32, 'explorers:landHo': 2 | 4 | 8 | 16 | 32 };
 function rootPh(w) {
   const m = (w && w.config && w.config.modules) || {};
   let ph = ROOT_PH;
   if (m.explorers === true) ph |= PH_SCENARIO[`explorers:${m.exScenario || 'full'}`] || 0;
+  const ids = moduleIds(w);
+  if (ids.length === 1 && ids[0] === 'raids') ph |= PH_RAIDS;
   return ph;
 }
 export function modCaps(w) {
