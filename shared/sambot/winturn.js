@@ -1,0 +1,153 @@
+// A forced win on my own turn. The turn search (index.js) looks 3 moves ahead and counts every bank
+// trade as a move, so it misses wins that take more: trade, trade, trade, city. In 4,000 paired games
+// against three hard bots the bot lost 41 games it could have won on the spot (lab/research/
+// REPORT.md, section 23). winLine finds such a line by a small exact search and index.js myTurn
+// plays it, one action a call.
+//
+// What a line may hold: cities, settlements and roads (for Longest Road, or to open a settlement
+// spot), each on a legal place as the position stands after the builds before it. The whole line is
+// paid from my hand: what one build lacks is bought at the bank with cards no build of the line
+// needs, so the trades can come in any order. It does not buy action cards (their kind is luck) and
+// does not trade with players. Whoever is on turn wins on reaching the target, so every action of
+// the line is safe to play.
+//
+// Cost: the search is bounded by a work budget shared by all calls of one decision (a position looked
+// at or a road tried costs 1); a line it has no budget left to find is simply not played.
+
+import * as R from '../rules.js';
+import { RES, LONGEST_ROAD_MIN } from '../constants.js';
+import { build, canPay } from './sim.js';
+
+export const WORK = 150; // positions and roads one decision may look at
+
+const size = (cost) => { let n = 0; for (const r in cost) n += cost[r]; return n; };
+const add = (a, c) => { const o = { ...a }; for (const r in c) o[r] = (o[r] || 0) + c[r]; return o; };
+
+/**
+ * The first action (a build or a bank trade) of a line that wins this turn, or null.
+ * w: my own position (w.you, w.hand, w.vpTotal: my points with my victory-point cards);
+ * rates: my bank rates by resource; maxBuilds: the longest line looked at; budget: { n } work left
+ * for this decision (shared between calls).
+ */
+export function winLine(w, rates, maxBuilds = 6, budget = { n: WORK }) {
+  const me = w.you, target = w.vpTarget || 10, costs = w.costs;
+  const need = target - (w.vpTotal || 0);
+  if (!costs || !costs.road || !costs.settlement || !costs.city || need <= 0 || need > 5 || !w.hand) return null;
+  const H = {};
+  let cards = 0;
+  for (const r of RES) { H[r] = Math.floor((w.hand[r] || 0) + 1e-9); cards += H[r]; }
+  // A bound that needs no search: a point costs a settlement or a city, Longest Road (2 points) its roads.
+  const roadsOn = !w.noAwards && !w.noRoads && !!w.awards && w.awards.longestRoad !== me;
+  const perPoint = Math.min(size(costs.settlement), size(costs.city));
+  // Lab (w.ph & PH_SPOT, forecast.js): where a settlement may score more than 1 (a new island +2, a caravan junction +1),
+  // the bound allows 3 points a build, and each settlement is tried on the spots that score most (spotFor).
+  const spotVp = (w.ph & 128) && (w.sea || w.onBuilt);
+  let least = (spotVp ? Math.ceil(need / 3) : need) * perPoint;
+  if (roadsOn) {
+    const holder = w.awards.longestRoad;
+    const reach = Math.max(LONGEST_ROAD_MIN, holder != null ? (w.players[holder].roadLen || 0) + 1 : 0);
+    const roads = Math.max(1, reach - (w.players[me].roadLen || 0));
+    least = Math.min(least, roads * size(costs.road) + Math.max(0, need - 2) * perPoint);
+  }
+  if (cards < least) return null;
+  // Can my hand pay `sum` (the cost of several builds), buying what it lacks with what `sum` leaves over?
+  const pays = (sum) => {
+    let spare = 0, short = 0;
+    for (const r of RES) {
+      const d = H[r] - (sum[r] || 0);
+      if (d >= 0) { const k = rates && rates[r]; if (k > 0) spare += Math.floor(d / k); } else { if ((w.bank[r] || 0) < -d) return false; short -= d; }
+    }
+    return short <= spare;
+  };
+  const dfs = (x, sum, left) => { // the builds of a winning line from x, or null
+    if ((x.vpTotal || 0) >= target) return [];
+    if (left <= 0 || budget.n <= 0) return null;
+    budget.n--;
+    const pieces = x.players[me].piecesLeft || {};
+    const opts = [];
+    if (pieces.city > 0) { const s2 = add(sum, costs.city); if (pays(s2)) { const at = R.legalCities(x, me)[0]; if (at !== undefined) opts.push(['city', at, s2]); } }
+    if (pieces.settlement > 0) { const s2 = add(sum, costs.settlement); if (pays(s2)) { const at = spotVp ? spotFor(x, me, budget) : R.legalSettlements(x, me)[0]; if (at !== undefined) opts.push(['settlement', at, s2]); } }
+    if (pieces.road > 0 && !x.noRoads) {
+      const s2 = add(sum, costs.road);
+      // A road only where it can matter: Longest Road still within the line, or no place for a settlement yet.
+      const holder = x.awards ? x.awards.longestRoad : null;
+      const reach = Math.max(LONGEST_ROAD_MIN, holder != null && holder !== me ? (x.players[holder].roadLen || 0) + 1 : 0);
+      const award = roadsOn && holder !== me && reach - (x.players[me].roadLen || 0) <= left;
+      const spot = pieces.settlement > 0 && left >= 2 && R.legalSettlements(x, me).length === 0;
+      if ((award || spot) && pays(s2)) {
+        let far = null, fv = -1, open = null, ov = 0;
+        for (const e of R.legalRoads(x, me)) {
+          if (--budget.n < 0) break;
+          const y = build(x, me, 'road', e, { free: true });
+          const v = (y.vpTotal || 0) * 100 + (y.players[me].roadLen || 0);
+          if (award && v > fv) { fv = v; far = e; }
+          if (spot) { const o = R.legalSettlements(y, me).length; if (o > ov) { ov = o; open = e; } }
+        }
+        if (far !== null) opts.push(['road', far, s2]);
+        if (open !== null && open !== far) opts.push(['road', open, s2]);
+      }
+    }
+    for (const [kind, at, s2] of opts) {
+      const rest = dfs(build(x, me, kind, at, { free: true }), s2, left - 1);
+      if (rest) return [{ kind, at }, ...rest];
+    }
+    return null;
+  };
+  const line = dfs(w, {}, maxBuilds);
+  if (!line || !line.length) return null;
+  const first = costs[line[0].kind];
+  if (canPay(H, first)) return { type: 'build', kind: line[0].kind, at: line[0].at };
+  // One bank trade toward the first build, paid with a card the whole line leaves over.
+  const total = line.reduce((t, b) => add(t, costs[b.kind]), {});
+  const lack = RES.find((r) => H[r] < (first[r] || 0));
+  const src = RES.filter((r) => rates && rates[r] > 0 && H[r] - (total[r] || 0) >= rates[r]).sort((a, b) => rates[a] - rates[b])[0];
+  if (!lack || !src) return null;
+  return { type: 'bankTrade', give: { [src]: rates[src] }, get: { [lack]: 1 } };
+}
+
+/** The legal settlement spot (of the first SPOT_TRIES) that gives me the most points (module points via build: islandBonus, onBuilt). */
+const SPOT_TRIES = 6;
+function spotFor(x, me, budget) {
+  const spots = R.legalSettlements(x, me);
+  if (spots.length <= 1) return spots[0];
+  let best = spots[0], bv = -Infinity;
+  for (let i = 0; i < spots.length && i < SPOT_TRIES; i++) {
+    if (--budget.n < 0) break;
+    const v = build(x, me, 'settlement', spots[i], { free: true }).vpTotal || 0;
+    if (v > bv) { bv = v; best = spots[i]; }
+  }
+  return best;
+}
+
+/**
+ * Player trades that complete a winning line this turn: [{ give, get }], up to `maxGet` cards got (one
+ * card where one is enough, else two, else three) for one or two cards of one kind given, the fewest
+ * given first. A line I can play without a trade is winLine's; this is for the
+ * turns when one card from another player is all that is missing. Offered to the table, such a trade
+ * costs nothing if nobody takes it (index.js winOffer).
+ */
+export function winTrades(w, rates, maxBuilds = 6, budget = { n: WORK }, maxGet = 1) {
+  const H = {};
+  for (const r of RES) H[r] = Math.floor((w.hand[r] || 0) + 1e-9);
+  const out = [];
+  for (let m = 1; m <= maxGet && !out.length; m++) {
+    const gets = [];
+    const pick = (from, left, got) => { // every multiset of m kinds
+      if (left === 0) { gets.push({ ...got }); return; }
+      for (let i = from; i < RES.length; i++) { got[RES[i]] = (got[RES[i]] || 0) + 1; pick(i, left - 1, got); if (--got[RES[i]] === 0) delete got[RES[i]]; }
+    };
+    pick(0, m, {});
+    for (const k of [1, 2]) {
+      for (const g of RES) {
+        if (H[g] < k) continue;
+        for (const get of gets) {
+          if (get[g] || budget.n <= 0) continue;
+          const hand = { ...H, [g]: H[g] - k };
+          for (const r in get) hand[r] += get[r];
+          if (winLine({ ...w, hand }, rates, maxBuilds, budget)) out.push({ give: { [g]: k }, get });
+        }
+      }
+    }
+  }
+  return out;
+}

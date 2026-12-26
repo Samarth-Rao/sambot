@@ -1,0 +1,560 @@
+// The settings the research added (lab/research/REPORT.md), kept apart
+// from index.js so that file only carries one-line hooks:
+//
+//   forecastPick   among my best few moves (by the turn search) choose by where
+//                  the next two rounds lead as well (forecast.js). Measured
+//                  +8.4 points of win share against three hard bots.
+//   setupByFinal   opening spots judged by the draft they lead to, completed:
+//                  the general model makes the shortlists and plays everyone's
+//                  remaining picks, and the finished draft is scored half by
+//                  the general model and half by the opening model
+//                  (opening.js, fitted on 30,000 completed openings). +4.9
+//                  points alone, +3.3 on top of the move choice.
+//   devBias        buying an action card gets a small bonus in that choice
+//                  (0.05 of win probability). The forecast bought cards but never
+//                  played them, and the win model rates an unplayed card low;
+//                  playouts with the real engine showed "end the turn" where
+//                  "buy a card" was better as the commonest mistake. +4.9
+//                  points on top of the two above. Since the forecast plays
+//                  the cards (fk, base game) it is 0.025 there; 0.05 in modules.
+//   fk             the forecast plays knights (robber, steals, Largest Army),
+//                  year of plenty, monopoly and road building (forecast.js).
+//   nextOptions    the options for all three and for the fast path (kernel.js),
+//                  and opts.next, the one switch that turns them on where they
+//                  were measured. Without it the bot plays exactly as before.
+
+import * as R from '../rules.js';
+import { LARGEST_ARMY_MIN, LONGEST_ROAD_MIN } from '../constants.js';
+import { value, asSeat } from './brain.js';
+import { build } from './sim.js';
+import { settleFast, noteCheck } from './fast.js';
+import { rollout, openRollout, runRollout, closeRollouts, pairedDiff, raceSe, raceStats, RACE_BLOCK, RACE_Z } from './forecast.js';
+import { openingFeatures, openingProbsOf } from './opening.js';
+import { OPENING_MODEL } from './opening-weights.js';
+import { OPENING_BOOK } from './opening-book.js';
+
+/** What opts.next turns on: rounds of forecast for the move choice, weight of the opening model on completed drafts, the bonus for buying an action card. */
+// fk: the forecast plays knights, moves the robber and Largest Army, and plays the other action cards
+// (forecast.js fkModel; base game only). With it the card bonus was retuned: 0.025 beat 0.05 by +1.2 ±0.9
+// and 0 lost 0.9 ±1.6 (4,000 paired boards each vs 3 hard bots). fk 2 + 0.025 vs fk off + 0.05: +4.4 ±1.5
+// vs 3 hard bots, +5.3 ±1.9 in max mode; fk 2 alone +2.4 ±2.2 at a table of two SamBots and a hard bot.
+export const NEXT = { rootf: 2, openw: 0.5, devbias: 0.025, fk: 2 };
+const DEVBIAS_NO_FK = 0.05; // the card bonus where fk does not apply (module games), as measured before it
+
+/** Whether callers that say nothing get it. Set true to make the research settings the bot's own (then recalibrate the ranked anchors). */
+const NEXT_DEFAULT = true;
+
+const SECOND_SHORTLIST = 6; // second settlement: options followed to the end of the draft
+const REPLY_SHORTLIST = 3; // first settlement: my second picks tried after each first pick
+
+const PARTS = ['rootf', 'openw', 'devbias'];
+const PARTS_ALL = PARTS;
+
+/**
+ * Module games where paired benchmarks (lab/web/bench.mjs, SamBot with
+ * and without) showed a part of opts.next helps: module id (seafarers by map,
+ * 'seafarers:fog') -> the parts kept on there. A game with several modules
+ * gets only the parts every one of them allows. Missing = all off.
+ */
+export const NEXT_MODULES = {
+  // all three parts vs the plain level 10, head to head with two hard bots (600 games each, win share):
+  events: PARTS_ALL, // 57.7% vs 17.2%
+  fishing: PARTS_ALL, // 50.3% vs 30.8%
+  rivers: PARTS_ALL, // 52.2% vs 25.3%
+  caravans: PARTS_ALL, // 47.0% vs 23.0%
+  wagons: PARTS_ALL, // 39.3% vs 27.5%
+  knights: PARTS_ALL, // 30.8% vs 24.3%
+  raids: PARTS_ALL, // 34.7% vs 30.0% (1,200 games)
+  // the forecast move choice alone: all three were even (27.5% vs 27.2%); the opening model doesn't know its harbor openings
+  explorers: ['rootf'], // 28.8% vs 24.0% (1,200 games)
+  // islands map: the forecast choice alone 38.7% vs 26.3%; all three 33.3% vs 27.8%, and 32.0% vs 34.0% against the choice alone
+  'seafarers:islands': ['rootf'],
+  'seafarers:fog': PARTS_ALL, // 41.8% vs 22.0%; all three vs the forecast choice alone 42.3% vs 27.8%
+};
+
+
+/** The active modules of a game, seafarers by map. */
+export function moduleIds(w) {
+  const m = (w && w.config && w.config.modules) || {};
+  const out = [];
+  for (const k in m) if (m[k] === true) out.push(k === 'seafarers' ? `seafarers:${m.seaMap || 'islands'}` : k);
+  return out;
+}
+
+/**
+ * What opts.next turns on here: NEXT, a part of it, or null. Only where it was
+ * measured: a level that plays its best move (temperature 0; the lower levels
+ * are calibrated by their temperature and stay as they are), in the base game
+ * (any rule variant), or in module games per NEXT_MODULES. opts.nextMods
+ * (lab) overrides NEXT_MODULES: true for all parts, or a list of parts.
+ */
+export function nextParts(opts, w, temperature) {
+  if (!(opts.next ?? NEXT_DEFAULT) || temperature > 0) return null;
+  const ids = moduleIds(w);
+  if (!ids.length && !(w && w.sea)) return NEXT;
+  let allow = PARTS;
+  if (opts.nextMods !== undefined) allow = opts.nextMods === true ? PARTS : opts.nextMods || [];
+  else for (const id of ids.length ? ids : ['seafarers:islands']) allow = allow.filter((k) => (NEXT_MODULES[id] || []).includes(k));
+  if (!allow.length) return null;
+  return Object.fromEntries(allow.map((k) => [k, k === 'devbias' ? DEVBIAS_NO_FK : NEXT[k]])); // module games: no fk, so the bonus measured without it
+}
+
+/** Whether any part of opts.next applies (see nextParts). */
+export const nextOn = (opts, w, temperature) => !!nextParts(opts, w, temperature);
+
+/**
+ * Module games (where next.fk is off): which of the base game's offer and endgame pieces apply,
+ * by what the view says the game has. ROOT_MODPORT = 0 (lab: opts.modport) turns them all off there.
+ *   offers   default-mode offers (ROOT_SELFOFFER) and win offers (ROOT_WINOFFER): cards only, any module
+ *   steal    a robber or knight steal valued by the chance it completes a winning line (ROOT_WINSTEAL)
+ *   winTurn  the forced win (winturn.js): not in MODPORT_NO_WINTURN (see there)
+ *   fk       the knight forecast: dev cards, an on-board robber and the awards as in the base game
+ */
+// Each piece on, against the bot without them, 800 paired boards vs 3 hard bots (so5wo7wt6ws2 = this switch):
+// islands +11.0 ±3.9, fog +13.8 ±4.0, knights +11.6 ±3.9, explorers +6.6 ±3.6, events +15.3 ±4.0, fishing
+// +11.4 ±3.8, caravans +13.8 ±4.1, raids +12.6 ±4.1, wagons +8.9 ±4.0 (offers alone, so5: islands +9.9, fog +11.6,
+// knights +9.3, explorers +5.4, events +13.1).
+export const ROOT_MODPORT = 1;
+const MODPORT_NO_WINTURN = new Set(); // modules where the forced win may claim a win it cannot see
+const FK_MODULES = new Set(['events', 'fishing', 'rivers', 'caravans']);
+// The knight forecast (NEXT.fk) in those modules and their combos: fkx vs without, 800 paired boards each on two seeds
+// vs 3 hard bots: events +3.0 ±3.3 / +0.9 ±3.1, rivers +4.1 ±3.2 / +3.6 ±3.4, caravans +2.4 ±3.4 / +0.9 ±3.2,
+// fishing +0.3 ±2.5 / +1.5 ±2.6; all 6,400 together about +2.1 ±1.1. ROOT_FKMODS = 0 turns it off (lab: nofk).
+export const ROOT_FKMODS = 1;
+// Module consistency fixes on by default (forecast.js PH_*; a lab phN flag replaces these bits, phx clears them).
+// PH_SHIP (256): seafarers forecast settles by ship and counts the island bonus. Paired vs 3 hard bots on the islands
+// map: +4.1 ±3.2 (800 boards, offers on in both arms), +2.2 ±2.2 (1,600 fresh boards); fog +0.1 ±1.6 (800).
+export const ROOT_PH = 256;
+export function modCaps(w) {
+  const ids = moduleIds(w);
+  const winTurn = !ids.some((id) => MODPORT_NO_WINTURN.has(id.split(':')[0]));
+  return { offers: true, steal: true, winTurn, fk: !!ROOT_FKMODS && fkModulesOk(w) };
+}
+/** Whether the knight forecast may run in this module game (lab: opts.fkMods). */
+export function fkModulesOk(w) {
+  const m = (w && w.config && w.config.modules) || {};
+  if (w.sea || !w.devEnabled || w.noAwards) return false;
+  for (const k in m) if (m[k] === true && !FK_MODULES.has(k)) return false;
+  return true;
+}
+
+/** Bot settings for the fast path and the research options (spread into index.js makeBot). */
+export function nextOptions(opts, w, temperature) {
+  const next = nextParts(opts, w, temperature) || {};
+  // Module games with any part of next on: the offer and endgame pieces by capability (modCaps).
+  const port = !next.fk && next.rootf && (opts.modport ?? ROOT_MODPORT) ? modCaps(w) : null;
+  const fkMods = opts.fkMods !== undefined ? !!opts.fkMods && fkModulesOk(w) : !!(port && port.fk);
+  return {
+    fast: opts.fast ?? true, // the typed-array kernel (kernel.js): same numbers, much faster; 'check' runs both and compares
+    nodes: opts.nodes || 0, // with a node budget the turn search deepens step by step past `depth` (fast.js rootSearch)
+    maxDepth: opts.maxDepth || 8,
+    rootRounds: opts.rootf ?? next.rootf ?? 0, // rounds of forecast blended into the choice between my best moves (0 = off)
+    rootMix: opts.rootm ?? 0.5, // its weight against the search value
+    rootDiv: opts.rootdiv ?? ROOT_DIV, // lab: which moves the forecast choice asks about, by kind (rootCands; lab: rdvN)
+    rootK: opts.rootk || 4, // how many of my best moves it is asked about
+    playBias: opts.playbias || 0,
+    rootSamples: opts.roots || 120, // simulated futures per move
+    race: opts.race ?? true, // forecasts that are compared stop early once one is behind beyond doubt (same dice; forecast.js)
+    openModel: opts.openModel || OPENING_MODEL, // { weights } for opening.js
+    openW: opts.openw ?? next.openw ?? (opts.openModel ? 1 : 0), // weight of the opening model on completed drafts (0 = off)
+    openTemp: opts.opentemp || 0, // pick opening spots at random by score (softmax temperature): varied openings, as training data for the opening model
+    book: opts.book === false ? null : opts.book || (next.openw !== undefined && bookHere(next, w) ? OPENING_BOOK : null), // opening book model: { first, second } of { top, terms } (setupByFinal); none = the recipe's own blend
+    fkMods, // the knight forecast in module games that have the base game's cards, robber and awards (forecast.js fkModel; modCaps; lab: fkx)
+    relFix: opts.relfix ?? ROOT_RELFIX, // 5-8 players' turn order in the features (features.js, kernel.js; lab: rfN)
+    ph: opts.ph ?? (port ? ROOT_PH : 0), // module consistency fixes, a bit per fix (features.js, forecast.js PH_*): ROOT_PH in module games; lab phN replaces it
+    fkRob: opts.fkRob ?? next.fkRob ?? 0, // who the forecast's robber treats as leader (forecast.js fkModel; lab: rblN)
+    fkForecast: opts.fk === true ? 1 : opts.fk !== undefined ? Number(opts.fk) || 0 : next.fk || (fkMods ? NEXT.fk : 0), // 1: the forecast plays knights, moves the robber and Largest Army; 2: also the other action cards (forecast.js fkModel; lab: fk, fk2, nofk)
+    devBias: opts.devbias ?? next.devbias ?? 0, // added to buying an action card in the forecast move choice (win probability; 0 = off)
+    resid: opts.resid ?? (next.fk ? ROOT_RESID : 0), // scale of the root corrections (ROOT_TERMS); on where the knight forecast is on: they were fitted on that bot
+    residCap: opts.residcap ?? ROOT_CAP, // the most they may move one move's score (win probability)
+    winOffer: opts.winoffer ?? (next.fk || (port && port.offers) ? ROOT_WINOFFER : 0), // offers per turn of a player trade that completes a winning line this turn (index.js winOffer; 0 = off)
+    selfOffer: opts.selfoffer ?? (next.fk || (port && port.offers) ? ROOT_SELFOFFER : 0), // default mode: offers a turn, screened ones first, then the best for me alone (index.js bestOffer; 0 = the persona's one screened offer)
+    offerWork: opts.offerwork ?? 0, // lab (owN: N hundred): plain-search positions after which no further default-mode offer is searched in a decision (0 = no cap)
+    humanOffers: opts.humanoffers ?? ROOT_HUMANOFFERS, // the cap on those offers when any other seat is a person (each holds the table up to ~13 s)
+    pHold: opts.phold ?? ROOT_PHOLD, // lab: a partner may hold the cards I ask for at this chance, not only by expected counts (index.js mayHold; 0 = off; lab: hpN, N percent)
+    winGet: opts.winget ?? ROOT_WINGET, // the most cards such an offer asks for
+    winSteal: opts.winsteal ?? (next.fk || (port && port.steal) ? ROOT_WINSTEAL : 0), // a steal on my turn that may complete a winning line: bonus = its chance; a knight is played for one from this chance (0 = off)
+    winTurn: opts.winturn ?? (next.fk || (port && port.winTurn) ? ROOT_WINTURN : 0), // a line of builds and bank trades that wins this turn is played when there is one (winturn.js); on where the corrections are
+    onMoves: opts.onMoves || null, // research tools: called with my scored moves [[value, action]] and my pick at each turn decision
+  };
+}
+
+/**
+ * Root corrections: small amounts added to the scores of my best few moves in the forecast move
+ * choice, by kind of move and situation (win probability). The search-and-forecast score underrates
+ * acting now against ending the turn, more with a larger hand, and misjudges some card purchases and
+ * bank trades; these terms are what playouts with the real engine say about it. Fitted on
+ * 8,966 recorded turn decisions of the bot with the knight forecast (lab/research/mistakes:
+ * gen.mjs records, rerank.py fits: a pairwise logistic fit on the pairs of moves the playouts tell
+ * apart, the score itself frozen; ridge 300). rerank.py computes the same terms by the same
+ * definitions (feats_both): keep the two in step. Everything used is public or my own hand, and
+ * nothing depends on what another player offers or says.
+ *   buy*    buying an action card: Army = the next knight takes Largest Army or keeps it from a rival
+ *           one behind and I hold no unplayed card; Ahead = I hold it, rivals 2+ behind; Holding = I
+ *           already hold an unplayed card; Far = 2+ knights short; Late = somebody has 7+ points
+ *   road*   Poor = my hand is 4 or less, Rich = 8+, Two = two short of Longest Road, Hold = I hold it
+ *   bank*   Poor/Rich/VeryRich = my hand 4-, 8+, 11+; Card = for wool, grain or stone; En* = the trade
+ *           makes a city / settlement / card / road affordable that was not; None = nothing new;
+ *           Breaks = it gives up something affordable; Under7 = it takes my hand from over 7 to 7 or less
+ *   pass*   ending the turn with 8+ / 11+ cards       play*   Road Building, Year of Plenty, Monopoly
+ */
+export const ROOT_RESID = 1; // scale (0 = off)
+export const ROOT_CAP = 0.06; // no move's score moves by more than this
+export const ROOT_WINTURN = 6; // a forced win on my turn (winturn.js): the longest line looked for, in builds (0 = off)
+export const ROOT_WINOFFER = 7; // when cards from a player complete a winning line this turn, offer that trade, up to this many offers a turn (index.js winOffer; 0 = off; 3 before 12/25 01:00)
+export const ROOT_SELFOFFER = 5; // default mode (3 before 12/25 06:30): up to this many offers a turn: those a player like me would take first, else the best for me alone; none repeated the next turn (index.js bestOffer); 0 = off: one screened offer a turn
+export const ROOT_HUMANOFFERS = 2; // default-mode offers a turn when a person sits at the table (bots answer at once; people take up to 6 s + 3 s grace each)
+export const ROOT_WINGET = 3; // the most cards such an offer asks for (1 before 12/25 01:00)
+export const ROOT_WINSTEAL = 0.2; // a steal that may complete a winning line this turn (index.js winAfter): play a knight for it from this chance; 0 = off
+export const ROOT_PHOLD = 0; // default-mode and win offers (index.js mayHold): ask a partner whose tracked counts are fractional when P(they hold the cards) >= this (0 = off: expected counts >= the cards)
+export const ROOT_RELFIX = 0; // 5-8 players (features.js): bit 1 = discard exposure for seats 4+ places from the roller (was the lowest), bit 2 = turn_rel3 for them too (0 = off)
+// The opening book (opening-book.js) is used in the base game at these table sizes: fitted and gated at 4,
+// measured in games at 3, 5 and 6 (lab/research/REPORT.md, section 20). Elsewhere the opening recipe decides.
+export const BOOK_SEATS = [3, 4, 5, 6];
+const bookHere = (next, w) => !!next.fk && !!w && Array.isArray(w.players) && BOOK_SEATS.includes(w.players.length);
+export const ROOT_TERMS = {
+  buy: 0.007, buyArmy: 0.026, buyAhead: -0.001, buyHolding: -0.017, buyFar: 0.001, buyLate: -0.004,
+  road: 0.008, roadPoor: -0.038, roadRich: 0.013, roadTwo: 0.012, roadHold: 0.004, roadLate: 0.004,
+  bank: -0.018, bankPoor: -0.035, bankRich: 0.023, bankVeryRich: -0.014, bankCard: 0.005, bankArmy: 0.015,
+  bankEnCity: 0.010, bankEnSettle: 0.001, bankEnDev: 0.027, bankEnRoad: 0.012, bankNone: -0.003, bankBreaks: 0.003, bankUnder7: -0.013,
+  passRich: -0.010, passVeryRich: -0.024, knight: 0.024, knightArmy: 0.035, playRoads: 0.034, playPlenty: 0.034, playMonopoly: 0.013, playLate: 0.019,
+  settlement: 0.030, city: 0.023, cityLate: -0.009,
+};
+const CARD_RES = { wool: 1, grain: 1, stone: 1 };
+const ROOT_COSTS = { city: { grain: 2, stone: 3 }, settlement: { wood: 1, brick: 1, wool: 1, grain: 1 }, dev: { wool: 1, grain: 1, stone: 1 }, road: { wood: 1, brick: 1 } };
+const affords = (h, c) => { for (const r in c) if (!((h[r] || 0) >= c[r])) return false; return true; };
+function rootSituation(w) {
+  const me = w.you, P = w.players, la = w.awards ? w.awards.largestArmy : null, lr = w.awards ? w.awards.longestRoad : null;
+  const mine = P[me].soldiers || 0;
+  let rival = 0, lead = 0, hand = 0, held = 0;
+  for (let q = 0; q < P.length; q++) {
+    if (q !== me && (P[q].soldiers || 0) > rival) rival = P[q].soldiers || 0;
+    if (P[q].vp > lead) lead = P[q].vp;
+  }
+  for (const r in w.hand) hand += w.hand[r] || 0;
+  for (const c of w.dev || []) if (c.type !== 'victoryPoint') held++;
+  const short = la === me ? 0 : (la != null ? (P[la].soldiers || 0) + 1 : LARGEST_ARMY_MIN) - mine;
+  const rshort = lr === me ? 0 : (lr != null ? (P[lr].roadLen || 0) + 1 : LONGEST_ROAD_MIN) - (P[me].roadLen || 0);
+  return { hand, held, short, behind: mine - rival, takes: short === 1 || (short === 0 && mine - rival <= 1), late: lead >= 7, rshort, holdRoad: lr === me, cards: w.hand, noDev: !w.devEnabled };
+}
+/** The correction for one move (before the scale and the cap). */
+export function rootTerm(T, S, act) {
+  let x = 0;
+  switch (act.type) {
+    case 'buyDev':
+      x = T.buy;
+      if (S.held === 0 && S.takes) x += T.buyArmy;
+      if (S.short === 0 && S.behind >= 2) x += T.buyAhead;
+      if (S.held >= 1) x += T.buyHolding;
+      if (S.short >= 2) x += T.buyFar;
+      if (S.late) x += T.buyLate;
+      break;
+    case 'build':
+      if (act.kind === 'road') {
+        x = T.road;
+        if (S.hand <= 4) x += T.roadPoor;
+        if (S.hand >= 8) x += T.roadRich;
+        if (S.rshort === 2) x += T.roadTwo;
+        if (S.holdRoad) x += T.roadHold;
+        if (S.late) x += T.roadLate;
+      } else if (act.kind === 'settlement') x = T.settlement;
+      else if (act.kind === 'city') x = T.city + (S.late ? T.cityLate : 0);
+      break;
+    case 'bankTrade': {
+      let card = false;
+      for (const r in act.get) if (CARD_RES[r]) card = true;
+      x = T.bank;
+      if (S.hand <= 4) x += T.bankPoor;
+      if (S.hand >= 8) x += T.bankRich;
+      if (S.hand >= 11) x += T.bankVeryRich;
+      if (card) x += T.bankCard;
+      if (card && S.held === 0 && S.takes) x += T.bankArmy;
+      if (T.bankNone !== undefined) { // what the trade makes affordable (by my cards alone)
+        const after = { ...S.cards };
+        for (const r in act.give) after[r] = (after[r] || 0) - act.give[r];
+        for (const r in act.get) after[r] = (after[r] || 0) + act.get[r];
+        let any = false, breaks = false, n = 0;
+        for (const k in ROOT_COSTS) {
+          if (k === 'dev' && S.noDev) continue; // module games without action cards (knights, explorers, raids, wagons)
+          const b4 = affords(S.cards, ROOT_COSTS[k]), now = affords(after, ROOT_COSTS[k]);
+          if (now && !b4) { any = true; x += k === 'city' ? T.bankEnCity : k === 'settlement' ? T.bankEnSettle : k === 'dev' ? T.bankEnDev : T.bankEnRoad; }
+          if (b4 && !now) breaks = true;
+        }
+        for (const r in after) n += after[r] || 0;
+        if (!any) x += T.bankNone;
+        if (breaks) x += T.bankBreaks;
+        if (S.hand > 7 && n <= 7) x += T.bankUnder7;
+      }
+      break;
+    }
+    case 'endTurn':
+      if (S.hand >= 8) x += T.passRich;
+      if (S.hand >= 11) x += T.passVeryRich;
+      break;
+    case 'playDev':
+      if (act.card === 'soldier') x = T.knight + (S.takes ? T.knightArmy : 0);
+      else if (T.playLate !== undefined) {
+        x = act.card === 'roadBuilding' ? T.playRoads : act.card === 'yearOfPlenty' ? T.playPlenty : act.card === 'monopoly' ? T.playMonopoly : 0;
+        if (S.late && (act.card === 'roadBuilding' || act.card === 'yearOfPlenty' || act.card === 'monopoly')) x += T.playLate;
+      }
+      break;
+    default:
+  }
+  return x;
+}
+/** bias(act): what is added to a move's score at the root: the card bonus and, with bot.resid, the corrections. */
+const PROGRESS = new Set(['roadBuilding', 'yearOfPlenty', 'monopoly']);
+function rootBias(bot, w) {
+  const devBias = bot.devBias, pb = bot.playBias || 0; // lab (opts.playbias): a bonus for playing a progress card (oracle: holding them is the largest card regret)
+  const base = (act) => (devBias && act.type === 'buyDev' ? devBias : 0) + (pb && act.type === 'playDev' && PROGRESS.has(act.card) ? pb : 0);
+  if (!bot.resid || !w.awards) return base;
+  const S = rootSituation(w), a = bot.resid, cap = bot.residCap;
+  return (act) => base(act) + Math.max(-cap, Math.min(cap, a * rootTerm(ROOT_TERMS, S, act)));
+}
+
+/**
+ * Between my best few moves (by the search), choose by where the next rounds
+ * lead as well: each is followed by the forecast (forecast.js: the rest of my
+ * turn built greedily, then dice, production and everyone's building for
+ * `rootRounds` rounds, the same dice for every move), and its score is the
+ * search value blended with the forecast's, plus `devBias` for buying an
+ * action card. Null when there is no choice.
+ *
+ * scored: [[value, { act, outs }]] as index.js myTurn builds it (ending the
+ * turn is one of them and has no outs).
+ */
+export function forecastPick(bot, w, scored) {
+  const top = bot.rootDiv ? rootCands(bot, scored) : scored.slice().sort((a, b) => b[0] - a[0]).slice(0, bot.rootK);
+  if (top.length < 2) return null;
+  if (bot.race && bot.fast === true) { const m = racePick(bot, w, top); if (m !== undefined) return m; }
+  let best = null, bv = -Infinity;
+  const bias = rootBias(bot, w);
+  for (const [v, m] of top) {
+    const end = m.act.type === 'endTurn';
+    const outs = end ? [[w, 1]] : m.outs();
+    let f = 0, tot = 0;
+    for (const [x, p] of outs) { f += p * rollout(bot, x, { rounds: bot.rootRounds, samples: bot.rootSamples, seed: w.turn, buildNow: !end }).value; tot += p; }
+    if (!(tot > 0)) continue;
+    const blended = (1 - bot.rootMix) * v + bot.rootMix * (f / tot) + bias(m.act);
+    if (blended > bv) { bv = blended; best = m; }
+  }
+  return best;
+}
+
+/**
+ * Lab (bot.rootDiv, ROOT_DIV): the moves forecastPick asks about, of different kinds. The forecast
+ * orders roads worse than the search does but kinds better, so the search alone picks the road (a
+ * second only within ROOT_DIV_GAP of the best), and the other slots go to other kinds.
+ * 1: that and ending the turn always in; 2: the road limit only; 3: ending the turn always in only.
+ * In order of search value, as the plain top K.
+ */
+export const ROOT_DIV = 0;
+export const ROOT_DIV_GAP = 0.005;
+function rootCands(bot, scored) {
+  const sorted = scored.slice().sort((a, b) => b[0] - a[0]);
+  const K = bot.rootK, mode = bot.rootDiv;
+  const isRoad = (m) => m.act.type === 'build' && m.act.kind === 'road';
+  const take = new Set();
+  if (mode === 1 || mode === 3) { const e = sorted.find(([, m]) => m.act.type === 'endTurn'); if (e) take.add(e); }
+  if (mode === 3) { for (const s of sorted) { if (take.size >= K) break; take.add(s); } return sorted.filter((s) => take.has(s)); }
+  let roads = 0, roadTop = null;
+  for (const s of sorted) {
+    if (take.size >= K) break;
+    if (isRoad(s[1])) {
+      if (roadTop === null) roadTop = s[0];
+      else if (roads >= 2 || roadTop - s[0] >= ROOT_DIV_GAP) continue;
+      roads++;
+    }
+    take.add(s);
+  }
+  for (const s of sorted) { if (take.size >= K) break; take.add(s); } // fewer kinds than slots: the rest by value
+  return sorted.filter((s) => take.has(s));
+}
+
+const PD = [0, 0];
+const mixed = []; // per-sample values of a move with several outcomes, one array per candidate
+
+/**
+ * forecastPick with early stopping: the same choice, for about half the
+ * simulation. The moves are run one after another, the likeliest winner first;
+ * each later one is compared with the best so far sample by sample (the same
+ * dice) every RACE_BLOCK samples and dropped once it is behind beyond doubt
+ * (RACE_Z standard errors of the paired difference). A move that runs all its
+ * samples gets exactly the score forecastPick gives it. undefined: a position
+ * the kernel does not model (forecastPick then runs the plain way).
+ */
+function racePick(bot, w, top) {
+  const S = bot.rootSamples, mix = bot.rootMix;
+  const bias = rootBias(bot, w);
+  const cands = top.map(([v, m], i) => ({ v, m, i, bias: bias(m.act) }));
+  for (const c of cands) c.prior = (1 - mix) * c.v + c.bias; // the score without the forecast
+  cands.sort((a, b) => b.prior - a.prior || a.i - b.i);
+  let best = null, bestVals = null, bestScore = -Infinity, nMixed = 0;
+  try {
+    for (const c of cands) {
+      const end = c.m.act.type === 'endTurn';
+      const outs = end ? [[w, 1]] : c.m.outs();
+      let tot = 0;
+      for (const [, p] of outs) tot += p;
+      if (!(tot > 0)) continue;
+      const ctxs = [];
+      for (const [x] of outs) {
+        const ctx = openRollout(bot, x, { rounds: bot.rootRounds, samples: S, seed: w.turn, buildNow: !end });
+        if (!ctx) return undefined;
+        ctxs.push(ctx);
+      }
+      // Per-sample values of the move: its outcomes weighted by their chances.
+      let vals = ctxs[0].vals;
+      if (ctxs.length > 1) { if (nMixed === mixed.length || mixed[nMixed].length < S) mixed[nMixed] = new Float64Array(S); vals = mixed[nMixed++]; }
+      let dropped = false;
+      for (let done = 0; done < S && !dropped;) {
+        const upTo = best ? Math.min(S, done + RACE_BLOCK) : S;
+        for (const ctx of ctxs) runRollout(ctx, upTo);
+        if (ctxs.length > 1) for (let k = done; k < upTo; k++) { let f = 0; for (let j = 0; j < ctxs.length; j++) f += outs[j][1] * ctxs[j].vals[k]; vals[k] = f / tot; }
+        done = upTo;
+        if (best && done < S) {
+          pairedDiff(vals, bestVals, done, PD);
+          if (c.prior - best.prior + mix * (PD[0] + RACE_Z * raceSe(PD[1], done)) < 0) dropped = true;
+        }
+      }
+      raceStats.runs += ctxs.length; raceStats.samples += S * ctxs.length;
+      if (dropped) { raceStats.stopped += ctxs.length; raceStats.saved += (S - ctxs[0].done) * ctxs.length; continue; }
+      // The score as forecastPick computes it.
+      let f = 0;
+      for (let j = 0; j < ctxs.length; j++) { let sum = 0; const v = ctxs[j].vals; for (let k = 0; k < S; k++) sum += v[k]; f += outs[j][1] * (sum / S); }
+      const score = (1 - mix) * c.v + mix * (f / tot) + c.bias;
+      if (score > bestScore || (score === bestScore && best && c.i < best.i)) { bestScore = score; best = c; bestVals = vals; }
+    }
+  } finally { closeRollouts(); }
+  return best ? best.m : null;
+}
+
+/** The seats in `order` each take the settlement spot they like best (by the general model from their own seat). */
+function greedyPicks(bot, x, order) {
+  for (const q of order) {
+    const xq = asSeat(x, q);
+    const spots = R.legalSettlements(xq, q);
+    let pick = null, pv = -1;
+    // Through the kernel where it models the position: one load per seat instead of one per spot.
+    const quick = bot.fast === true ? settleFast(bot, xq, q, spots, false, false) : null;
+    if (quick) {
+      for (let i = 0; i < spots.length; i++) if (quick[i][0] > pv) { pv = quick[i][0]; pick = spots[i]; }
+    } else {
+      const vals = [];
+      for (const at of spots) {
+        const v = value(bot, build(xq, q, 'settlement', at, { free: true }), false);
+        vals.push(v);
+        if (v > pv) { pv = v; pick = at; }
+      }
+      if (bot.fast === 'check') { const k = settleFast(bot, xq, q, spots, false, false); if (k) noteCheck('greedy', vals, k.map((t) => t[0])); }
+    }
+    if (pick == null) break;
+    x = build(x, q, 'settlement', pick, { free: true });
+  }
+  return x;
+}
+
+/**
+ * A completed draft seen from seat `me`: { pg, po, feats, v }. pg and po are
+ * P(me wins) by the general model and by the opening model, feats the opening
+ * features of every seat, v the recipe's blend of pg and po.
+ */
+function finalParts(bot, x, me) {
+  const feats = openingFeatures(x, { first: 0 });
+  const po = openingProbsOf(bot.openModel, feats)[me];
+  const pg = bot.openW >= 1 && !bot.book ? po : value(bot, x.you === me ? x : asSeat(x, me), false);
+  return { pg, po, feats, v: bot.openW >= 1 ? po : (1 - bot.openW) * pg + bot.openW * po };
+}
+
+/**
+ * Where the draft is expected to end after each of my candidate spots.
+ * cands: [[quick value, action, position after]] (index.js settleOptions).
+ * Returns [{ act, quick, x, pg, po, feats, v, reply }]: the completed draft x
+ * and its values (finalParts). For a first settlement the seats after me
+ * place, then I take my second spot (the best of a shortlist by the recipe's
+ * value; `reply` is that vertex), then the seats before me place theirs.
+ * Everyone else picks by the general model from their own seat.
+ */
+function completions(bot, w, cands, settleOptions) {
+  const second = (w.pending && w.pending.round) >= 2, me = w.you, n = w.players.length;
+  const tail = []; // the seats that place their second settlement after mine (the snake's tail)
+  for (let q = me - 1; q >= 0; q--) tail.push(q);
+  const order = []; // first pick: the seats after me place, then their second picks come before mine
+  for (let q = me + 1; q < n; q++) order.push(q);
+  for (let q = n - 1; q > me; q--) order.push(q);
+  const out = [];
+  for (const [quick, act, x0] of cands) {
+    if (second) { out.push({ act, quick, reply: null, x: null, ...finalParts(bot, greedyPicks(bot, x0, tail), me) }); continue; }
+    const x = greedyPicks(bot, x0, order);
+    const mine = settleOptions(bot, x, me, true, REPLY_SHORTLIST).sort((a, b) => b[0] - a[0]);
+    let best = null;
+    for (const [, a2, y0] of mine.slice(0, REPLY_SHORTLIST)) {
+      const fp = finalParts(bot, greedyPicks(bot, y0, tail), me);
+      if (!best || fp.v > best.v) best = { act, quick, reply: a2.vertex, x: null, ...fp };
+    }
+    out.push(best || { act, quick, reply: null, x: null, ...finalParts(bot, x, me) });
+  }
+  return out;
+}
+
+/**
+ * A candidate's score by an opening book model (lab/research/book): a
+ * weighted sum of what the recipe sees. terms: { name: weight } with names
+ *   q, pg, po        the quick value and the completed draft's two values
+ *   me.<feature>     my opening features in the completed draft (opening.js)
+ *   op.<feature>     the same, averaged over the other seats
+ */
+export function bookFeatures(d, me) {
+  const f = { q: d.quick, pg: d.pg, po: d.po };
+  const n = d.feats.length;
+  for (const k in d.feats[me]) {
+    f['me.' + k] = d.feats[me][k];
+    let s = 0;
+    for (let q = 0; q < n; q++) if (q !== me) s += d.feats[q][k];
+    f['op.' + k] = n > 1 ? s / (n - 1) : 0;
+  }
+  return f;
+}
+function bookScore(terms, d, me) {
+  const f = bookFeatures(d, me);
+  let s = 0;
+  for (const k in terms) s += terms[k] * (f[k] || 0);
+  return s;
+}
+
+/**
+ * My opening settlement, chosen by completed drafts. The opening model was
+ * fitted on completed openings and is only trusted there: used on a
+ * half-finished draft, or alone, it measured no better than the general model.
+ *
+ * With an opening book model (bot.book: { first, second }, each { top, terms })
+ * the shortlist is `top` spots by the quick value and each is scored by the
+ * model's terms: weights fitted on deep playout analysis of opening picks.
+ *
+ * settleOptions: index.js's own (bot, w, seat, second) -> [[value, action, view after]].
+ */
+export function setupByFinal(bot, w, settleOptions) {
+  const second = (w.pending && w.pending.round) >= 2, me = w.you;
+  const part = bot.book ? (second ? bot.book.second : bot.book.first) : null;
+  const top = part && part.top > 0 ? part.top : second ? SECOND_SHORTLIST : Math.max(1, bot.lookahead);
+  const first = settleOptions(bot, w, me, second, top).sort((a, b) => b[0] - a[0]); // positions for the shortlist only
+  if (!first.length) return undefined;
+  let best = first[0][1], bv = -Infinity, v2 = -Infinity;
+  for (const d of completions(bot, w, first.slice(0, top), settleOptions)) {
+    const v = part ? bookScore(part.terms, d, me) : d.v;
+    if (v > bv) { v2 = bv; bv = v; best = d.act; } else if (v > v2) v2 = v;
+  }
+  if (bot.onGap) bot.onGap(Number.isFinite(v2) ? bv - v2 : Infinity); // analysis only (Tradefolk ranked mode's engine-match check)
+  return best;
+}
+
+/**
+ * For research tools (the opening book's fit): what the recipe sees for the
+ * given spots of the pick at hand: [{ vertex, reply, v, f: bookFeatures }].
+ */
+export function openingDetail(bot, w, settleOptions, vertices) {
+  const second = (w.pending && w.pending.round) >= 2, me = w.you;
+  const want = new Set(vertices);
+  const cands = settleOptions(bot, w, me, second).filter((c) => want.has(c[1].vertex));
+  return completions(bot, w, cands, settleOptions).map((d) => ({ vertex: d.act.vertex, reply: d.reply, v: d.v, f: bookFeatures(d, me) }));
+}

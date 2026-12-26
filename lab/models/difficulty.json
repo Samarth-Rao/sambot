@@ -1,0 +1,125 @@
+{
+ "floor_elo": 986,
+ "ceiling_elo": 1837,
+ "curve": [
+  {
+   "temperature": 0.0,
+   "elo": 1837,
+   "se": 22
+  },
+  {
+   "temperature": 0.0063,
+   "elo": 1743,
+   "se": 21
+  },
+  {
+   "temperature": 0.0144,
+   "elo": 1651,
+   "se": 20
+  },
+  {
+   "temperature": 0.0279,
+   "elo": 1496,
+   "se": 20
+  },
+  {
+   "temperature": 0.0397,
+   "elo": 1417,
+   "se": 20
+  },
+  {
+   "temperature": 0.0545,
+   "elo": 1294,
+   "se": 21
+  },
+  {
+   "temperature": 0.0747,
+   "elo": 1179,
+   "se": 21
+  },
+  {
+   "temperature": 0.1124,
+   "elo": 1127,
+   "se": 21
+  },
+  {
+   "temperature": 0.423,
+   "elo": 1023,
+   "se": 24
+  },
+  {
+   "temperature": 3.0,
+   "elo": 986,
+   "se": 25
+  }
+ ],
+ "levels": [
+  {
+   "level": 1,
+   "target_elo": 986,
+   "temperature": 3.0,
+   "spec": "SAM:trade=true:temperature=3.0"
+  },
+  {
+   "level": 2,
+   "target_elo": 1080,
+   "temperature": 0.2043,
+   "spec": "SAM:trade=true:temperature=0.2043"
+  },
+  {
+   "level": 3,
+   "target_elo": 1175,
+   "temperature": 0.0775,
+   "spec": "SAM:trade=true:temperature=0.0775"
+  },
+  {
+   "level": 4,
+   "target_elo": 1269,
+   "temperature": 0.0583,
+   "spec": "SAM:trade=true:temperature=0.0583"
+  },
+  {
+   "level": 5,
+   "target_elo": 1364,
+   "temperature": 0.0455,
+   "spec": "SAM:trade=true:temperature=0.0455"
+  },
+  {
+   "level": 6,
+   "target_elo": 1458,
+   "temperature": 0.033,
+   "spec": "SAM:trade=true:temperature=0.033"
+  },
+  {
+   "level": 7,
+   "target_elo": 1553,
+   "temperature": 0.0219,
+   "spec": "SAM:trade=true:temperature=0.0219"
+  },
+  {
+   "level": 8,
+   "target_elo": 1647,
+   "temperature": 0.0146,
+   "spec": "SAM:trade=true:temperature=0.0146"
+  },
+  {
+   "level": 9,
+   "target_elo": 1742,
+   "temperature": 0.0064,
+   "spec": "SAM:trade=true:temperature=0.0064"
+  },
+  {
+   "level": 10,
+   "target_elo": 1837,
+   "temperature": 0.0,
+   "spec": "SAM:trade=true"
+  }
+ ],
+ "suggested": {
+  "easy": 3,
+  "medium": 6,
+  "hard": 10
+ },
+ "code": "46de09a",
+ "ratings_file": "ratings_4p_rank.json"
+}

@@ -1,0 +1,10 @@
+{
+  "name": "sambot",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node test/sambot.test.js && node test/sambot-variants.test.js"
+  }
+}

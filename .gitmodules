@@ -1,0 +1,4 @@
+[submodule "catanatron"]
+	path = catanatron
+	url = https://github.com/Samarth-Rao/catanatron.git
+	branch = sambot
