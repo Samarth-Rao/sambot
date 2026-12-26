@@ -79,33 +79,37 @@ function addVp(w, q, n) {
 // ---------------------------------------------------------------- longest road and largest army
 export function roadLen(w, p) {
   if (w.ships) for (const e in w.ships) if (w.ships[e].p === p) return routeLen(w, p);
-  const mine = [];
-  for (const e in w.roads) if (w.roads[e] === p) mine.push(Number(e));
-  if (!mine.length) return 0;
-  const set = new Set(mine);
+  // Runs for every road a search tries, so it works on flat arrays: mark[e] = 1 my road, 2 my road in use.
+  const { edges, vertices } = w.board, list = [];
+  if (mark.length < edges.length) mark = new Uint8Array(edges.length);
+  for (const e in w.roads) if (w.roads[e] === p) { const k = +e; list.push(k); mark[k] = 1; }
+  const all = list.length;
+  if (!all) return 0;
   let best = 0;
-  const used = new Set();
   const walk = (at, len) => {
     if (len > best) best = len;
-    if (R.vertexBlocks(w, at, p)) return;
-    for (const f of w.board.vertices[at].edges) {
-      if (used.has(f) || !set.has(f)) continue;
-      used.add(f);
-      const ev = w.board.edges[f].v;
+    if (best === all || R.vertexBlocks(w, at, p)) return; // no trail is longer than every road
+    const es = vertices[at].edges;
+    for (let i = 0; i < es.length; i++) {
+      const f = es[i];
+      if (mark[f] !== 1) continue;
+      mark[f] = 2;
+      const ev = edges[f].v;
       walk(ev[0] === at ? ev[1] : ev[0], len + 1);
-      used.delete(f);
+      mark[f] = 1;
     }
   };
-  for (const e of mine) {
-    const ev = w.board.edges[e].v;
-    for (const end of ev) {
-      used.add(e);
-      walk(ev[0] === end ? ev[1] : ev[0], 1);
-      used.delete(e);
-    }
+  for (let i = 0; i < all && best < all; i++) {
+    const e = list[i], ev = edges[e].v;
+    mark[e] = 2;
+    walk(ev[1], 1);
+    walk(ev[0], 1);
+    mark[e] = 1;
   }
+  for (let i = 0; i < all; i++) mark[list[i]] = 0;
   return best;
 }
+let mark = new Uint8Array(256); // roadLen's scratch, all 0 between calls
 
 /** Seafaring: longest route of roads and ships (they join only at the player's own building). */
 function routeLen(w, p) {

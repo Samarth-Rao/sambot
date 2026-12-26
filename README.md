@@ -14,16 +14,17 @@ It plays in two engines:
 
 | Table | SamBot wins | Each opponent |
 |---|---|---|
-| SamBot vs 3 AlphaBeta | 66.2% | 11.2% |
-| SamBot vs 3 F (value function) | 70.2% | 9.9% |
-| SamBot vs 2 AlphaBeta (3 players, fair 33%) | 74.3% | 12.8% |
+| SamBot vs 3 AlphaBeta | 69.8% | 10.1% |
+| SamBot vs 3 F (value function) | 72.5% | 9.2% |
+| SamBot vs 2 AlphaBeta (3 players, fair 33%) | 78.3% | 10.8% |
 
 400 games each (300 for 3 players), December 2026. Like AlphaBeta and F, SamBot sees everyone's resource
 cards here. With `SAMJS:honest=true` it sees only what card counting from the public log gives:
-71.2% vs 3 F and 69.0% vs 3 AlphaBeta.
+72.8% vs 3 F and 70.5% vs 3 AlphaBeta.
 
 Catanatron's bots never trade, so these numbers leave out SamBot's trading, which is a big part of its
 strength. Ratings on Tradefolk's ladder (hard bot pinned at 1500): level 10 = 1696, max mode = 1738.
+Those two were measured before the 26 December update, which made level 10 stronger (84.5% against 3 hard bots, from 76.3%).
 More in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Try to beat it

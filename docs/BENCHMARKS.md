@@ -8,11 +8,11 @@ Win share at a 4-player table (fair share 25%) unless stated, with 95% intervals
 
 | Table | Games | SamBot | Each opponent |
 |---|---|---|---|
-| SamBot vs 3 AlphaBeta | 400 | 66.2% [61.5, 70.7] | 11.2% |
-| SamBot vs 3 F | 400 | 70.2% [65.6, 74.5] | 9.9% |
-| SamBot vs 2 AlphaBeta (fair 33%) | 300 | 74.3% [69.1, 78.9] | 12.8% |
-| honest SamBot vs 3 F | 400 | 71.2% [66.6, 75.5] | 9.6% |
-| honest SamBot vs 3 AlphaBeta | 400 | 69.0% [64.3, 73.3] | 10.3% |
+| SamBot vs 3 AlphaBeta | 400 | 69.8% [65.1, 74.0] | 10.1% |
+| SamBot vs 3 F | 400 | 72.5% [67.9, 76.6] | 9.2% |
+| SamBot vs 2 AlphaBeta (fair 33%) | 300 | 78.3% [73.3, 82.6] | 10.8% |
+| honest SamBot vs 3 F | 400 | 72.8% [68.2, 76.9] | 9.1% |
+| honest SamBot vs 3 AlphaBeta | 400 | 70.5% [65.9, 74.8] | 9.8% |
 
 Notes:
 - Catanatron's AlphaBeta and F read the whole game state, including everyone's cards. By default
@@ -28,12 +28,12 @@ Notes:
 
 | Table | Result |
 |---|---|
-| level 10 vs 3 hard bots | about 76% |
-| max mode vs 3 hard bots | about 80% |
+| level 10 vs 3 hard bots | 84.5% (76.3% before the 26 December update) |
+| max mode vs 3 hard bots | about 80% (before the update) |
 | level 10 at a table of human-like bots | 80–96% (those bots need the non-public STAC fit) |
 
 Ratings (`node ranked/calibrate-bots.js 4000 --levels hard,sam1,...,sam10,sam10max`, Plackett–Luce
-on finishing order, hard pinned at 1500):
+on finishing order, hard pinned at 1500). Level 10 and max were rated before the 26 December update:
 
 | Level | sam1 | sam2 | sam3 | sam4 | sam5 | sam6 | sam7 | sam8 | sam9 | sam10 | max |
 |---|---|---|---|---|---|---|---|---|---|---|---|

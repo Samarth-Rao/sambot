@@ -310,7 +310,7 @@ function fkModel(bot, w, seed) {
   return {
     ...B, n, me, hw0, kn0, vpPub, rw, hv, pOppK, pNV, devN, mineK, guess, fK, cards, cR, cY, cM, dS, mineR, mineY, mineM,
     pDrawK: unseen > 0 ? Math.min(1, unseenK / unseen) : 0,
-    la0: la != null && la >= 0 ? la : -1, rob0: w.robber ?? -1, noAwards: !!w.noAwards,
+    la0: la != null && la >= 0 ? la : -1, rob0: w.robber ?? -1, robTot: !!bot.robTot && !modulesOn(w), noAwards: !!w.noAwards,
     friendly: !!(w.config && w.config.variants && w.config.variants.friendlyRobber),
     vh: w.board.vertices, seed: (seed * 7919 + 17) ^ 0x2545F491, wt: fkWeights(bot.terms),
   };
@@ -1020,6 +1020,7 @@ export function runRollout(c, upTo) {
         GS[iDiv] = div;
         GS[iTxv] = tot * vp;
         GS[iPxv] = tot * vp;
+        if (F && F.robTot && F.rob0 >= 0 && F.rob0 < F.nh && F.res[F.rob0] >= 0) { const back = S.hw[q * F.nh + F.rob0] * F.pr[F.rob0]; GS[iTp + F.res[F.rob0]] += back; GS[iTxv] = (tot + back) * vp; } // the robbed hex counts in total production, as in features.js
         let left = 0, first = 0;
         for (let j = 0; j < spN[q]; j++) if (spD[ub + j] === 0) { if (!left) first = spV[ub + j]; left++; }
         GS[iBn] = Math.min(left, 4);

@@ -23,13 +23,27 @@ export const WORK = 150; // positions and roads one decision may look at
 const size = (cost) => { let n = 0; for (const r in cost) n += cost[r]; return n; };
 const add = (a, c) => { const o = { ...a }; for (const r in c) o[r] = (o[r] || 0) + c[r]; return o; };
 
+// The positions a search reaches do not depend on the hand (every build in it is free; pays() counts the
+// cards), so calls that try other hands on one board share them. A node: a position, its legal places
+// and the positions after its builds, each worked out once.
+const nodeOf = (x) => ({ x, city: undefined, sett: undefined, setts: -1, roads: null, kids: new Map() });
+function kid(nd, me, kind, at) {
+  const key = kind[0] + at; // c, s, r + place
+  let k = nd.kids.get(key);
+  if (!k) nd.kids.set(key, k = nodeOf(build(nd.x, me, kind, at, { free: true })));
+  return k;
+}
+const cityAt = (nd, me) => { if (nd.city === undefined) nd.city = R.legalCities(nd.x, me)[0] ?? null; return nd.city; };
+function look(nd, me) { if (nd.setts < 0) { const l = R.legalSettlements(nd.x, me); nd.setts = l.length; nd.sett = l[0] ?? null; } return nd; }
+const roadsAt = (nd, me) => nd.roads || (nd.roads = R.legalRoads(nd.x, me));
+
 /**
  * The first action (a build or a bank trade) of a line that wins this turn, or null.
  * w: my own position (w.you, w.hand, w.vpTotal: my points with my victory-point cards);
  * rates: my bank rates by resource; maxBuilds: the longest line looked at; budget: { n } work left
  * for this decision (shared between calls).
  */
-export function winLine(w, rates, maxBuilds = 6, budget = { n: WORK }) {
+export function winLine(w, rates, maxBuilds = 6, budget = { n: WORK }, root = null) { // root: nodeOf(a position that differs from w in my hand only)
   const me = w.you, target = w.vpTarget || 10, costs = w.costs;
   const need = target - (w.vpTotal || 0);
   if (!costs || !costs.road || !costs.settlement || !costs.city || need <= 0 || need > 5 || !w.hand) return null;
@@ -59,41 +73,42 @@ export function winLine(w, rates, maxBuilds = 6, budget = { n: WORK }) {
     }
     return short <= spare;
   };
-  const dfs = (x, sum, left) => { // the builds of a winning line from x, or null
+  const dfs = (nd, sum, left) => { // the builds of a winning line from the node's position, or null
+    const x = nd.x;
     if ((x.vpTotal || 0) >= target) return [];
     if (left <= 0 || budget.n <= 0) return null;
     budget.n--;
     const pieces = x.players[me].piecesLeft || {};
     const opts = [];
-    if (pieces.city > 0) { const s2 = add(sum, costs.city); if (pays(s2)) { const at = R.legalCities(x, me)[0]; if (at !== undefined) opts.push(['city', at, s2]); } }
-    if (pieces.settlement > 0) { const s2 = add(sum, costs.settlement); if (pays(s2)) { const at = spotVp ? spotFor(x, me, budget) : R.legalSettlements(x, me)[0]; if (at !== undefined) opts.push(['settlement', at, s2]); } }
+    if (pieces.city > 0) { const s2 = add(sum, costs.city); if (pays(s2)) { const at = cityAt(nd, me); if (at !== null) opts.push(['city', at, s2]); } }
+    if (pieces.settlement > 0) { const s2 = add(sum, costs.settlement); if (pays(s2)) { const at = spotVp ? spotFor(x, me, budget) : look(nd, me).sett; if (at !== undefined && at !== null) opts.push(['settlement', at, s2]); } }
     if (pieces.road > 0 && !x.noRoads) {
       const s2 = add(sum, costs.road);
       // A road only where it can matter: Longest Road still within the line, or no place for a settlement yet.
       const holder = x.awards ? x.awards.longestRoad : null;
       const reach = Math.max(LONGEST_ROAD_MIN, holder != null && holder !== me ? (x.players[holder].roadLen || 0) + 1 : 0);
       const award = roadsOn && holder !== me && reach - (x.players[me].roadLen || 0) <= left;
-      const spot = pieces.settlement > 0 && left >= 2 && R.legalSettlements(x, me).length === 0;
+      const spot = pieces.settlement > 0 && left >= 2 && look(nd, me).setts === 0;
       if ((award || spot) && pays(s2)) {
         let far = null, fv = -1, open = null, ov = 0;
-        for (const e of R.legalRoads(x, me)) {
+        for (const e of roadsAt(nd, me)) {
           if (--budget.n < 0) break;
-          const y = build(x, me, 'road', e, { free: true });
+          const ny = kid(nd, me, 'road', e), y = ny.x;
           const v = (y.vpTotal || 0) * 100 + (y.players[me].roadLen || 0);
           if (award && v > fv) { fv = v; far = e; }
-          if (spot) { const o = R.legalSettlements(y, me).length; if (o > ov) { ov = o; open = e; } }
+          if (spot) { const o = look(ny, me).setts; if (o > ov) { ov = o; open = e; } }
         }
         if (far !== null) opts.push(['road', far, s2]);
         if (open !== null && open !== far) opts.push(['road', open, s2]);
       }
     }
     for (const [kind, at, s2] of opts) {
-      const rest = dfs(build(x, me, kind, at, { free: true }), s2, left - 1);
+      const rest = dfs(kid(nd, me, kind, at), s2, left - 1);
       if (rest) return [{ kind, at }, ...rest];
     }
     return null;
   };
-  const line = dfs(w, {}, maxBuilds);
+  const line = dfs(root || nodeOf(w), {}, maxBuilds);
   if (!line || !line.length) return null;
   const first = costs[line[0].kind];
   if (canPay(H, first)) return { type: 'build', kind: line[0].kind, at: line[0].at };
@@ -129,7 +144,7 @@ function spotFor(x, me, budget) {
 export function winTrades(w, rates, maxBuilds = 6, budget = { n: WORK }, maxGet = 1) {
   const H = {};
   for (const r of RES) H[r] = Math.floor((w.hand[r] || 0) + 1e-9);
-  const out = [];
+  const out = [], root = nodeOf(w);
   for (let m = 1; m <= maxGet && !out.length; m++) {
     const gets = [];
     const pick = (from, left, got) => { // every multiset of m kinds
@@ -144,7 +159,7 @@ export function winTrades(w, rates, maxBuilds = 6, budget = { n: WORK }, maxGet 
           if (get[g] || budget.n <= 0) continue;
           const hand = { ...H, [g]: H[g] - k };
           for (const r in get) hand[r] += get[r];
-          if (winLine({ ...w, hand }, rates, maxBuilds, budget)) out.push({ give: { [g]: k }, get });
+          if (winLine({ ...w, hand }, rates, maxBuilds, budget, root)) out.push({ give: { [g]: k }, get });
         }
       }
     }
