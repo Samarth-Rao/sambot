@@ -24,7 +24,9 @@ cards here. With `SAMJS:honest=true` it sees only what card counting from the pu
 
 Catanatron's bots never trade, so these numbers leave out SamBot's trading, which is a big part of its
 strength. Ratings on Tradefolk's ladder (hard bot pinned at 1500): level 10 = 1696, max mode = 1738.
-Those two were measured before the 26 December update, which made level 10 stronger (84.5% against 3 hard bots, from 76.3%).
+Those two were measured before the two updates of 26 December, which made level 10 stronger (86.3% against 3 hard bots, from 77.1% on the same
+8,000 boards). The second one is about trading: it learns who accepts what during a game and can have two offers open at once. The table above was
+measured before that one.
 More in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Try to beat it

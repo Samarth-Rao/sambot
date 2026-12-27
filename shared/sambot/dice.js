@@ -11,7 +11,7 @@
 // rolls (null = plain dice). Memory per game and seat, fed by every call.
 
 import { N } from '../constants.js';
-import { gameKey } from './gamekey.js';
+import { gameKey, recall, makeRoom } from './gamekey.js';
 
 const DECK = [0, 0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]; // cards per sum: same as two dice
 const DRAWS_PER_DECK = 31;
@@ -53,9 +53,9 @@ export function diceOdds(view, me) {
   const key = keyOf(view, me);
   const names = view.players.map((pl) => pl.name);
   const cur = (view.log || []).map(entryKey);
-  let mem = games.get(key);
+  let mem = recall(games, key);
   if (!mem) {
-    if (games.size > 400) games.clear();
+    makeRoom(games, 400);
     // A fresh game (or setup) starts with a full deck; joining later, only a reshuffle in sight tells us where the deck is.
     const start = view.phase === 'setup' || (view.turn || 0) <= 1;
     mem = { drawn: DECK.map(() => 0), n: 0, known: start, prev: [] };

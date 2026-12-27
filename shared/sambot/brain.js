@@ -1,5 +1,5 @@
 // SamBot's judgement: the learned win model, beliefs about hidden cards, and
-// the persona-based trade judge. Ported from lab/src (my_player.py,
+// the persona-based trade judge. Ported from catanai (my_player.py,
 // beliefs.py, trading.py); the numbers come from weights.js.
 
 import { RES } from '../constants.js';

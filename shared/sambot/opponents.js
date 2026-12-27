@@ -10,7 +10,7 @@
 
 import { TERRAIN_RES, pips } from '../constants.js';
 import { logSignals } from './tracker.js';
-import { gameKey } from './gamekey.js';
+import { gameKey, recall, makeRoom } from './gamekey.js';
 
 /** Opening quality per seat from the board right after setup: { q: { pips, kinds, rel } }. */
 export function placementScores(view) {
@@ -66,8 +66,8 @@ export const SKILL = {
  */
 export function opponentSkill(view, me, opts = {}) {
   const key = keyOf(view);
-  if (view.phase !== 'setup' && !placements.has(key)) {
-    if (placements.size > 400) placements.clear();
+  if (view.phase !== 'setup' && !recall(placements, key)) {
+    makeRoom(placements, 400);
     placements.set(key, placementScores(view));
   }
   const place = placements.get(key) || {};

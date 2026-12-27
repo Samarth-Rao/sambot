@@ -11,7 +11,7 @@
 // from production, then counting resumes.
 
 import { RES, TERRAIN_RES, pips, COMMODITIES } from '../constants.js';
-import { gameKey } from './gamekey.js';
+import { gameKey, recall, makeRoom } from './gamekey.js';
 import { N, t } from '../names.js';
 import * as R from '../rules.js';
 
@@ -655,11 +655,11 @@ export function trackHands(view, me, opts = {}) {
 }
 function trackRun(view, me) {
   const key = keyOf(view, me);
-  let mem = games.get(key);
+  let mem = recall(games, key);
   const cur = (view.log || []).map(entryKey);
   const fresh = !mem;
   if (!mem) {
-    if (games.size > 400) games.clear();
+    makeRoom(games, 400);
     mem = { hands: {}, prev: null, mySteals: [], discards: [], flow: {}, prevBank: null };
     games.set(key, mem);
   }
@@ -702,6 +702,12 @@ function trackRun(view, me) {
   }
   reconcile(mem, view, me);
   return wholeAll(mem, view, me);
+}
+
+/** The cards seat `me` expects player q to hold, in fractions, before trackHands rounds them to whole cards (call trackHands first). */
+export function expectedHand(view, me, q) {
+  const mem = games.get(keyOf(view, me));
+  return (mem && mem.hands[q]) || {};
 }
 
 /** {seat: turns ended holding action cards without playing one} (call trackHands first). */

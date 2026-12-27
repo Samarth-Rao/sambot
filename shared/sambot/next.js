@@ -165,6 +165,9 @@ export function fkModulesOk(w) {
 /** Bot settings for the fast path and the research options (spread into index.js makeBot). */
 export function nextOptions(opts, w, temperature) {
   const next = nextParts(opts, w, temperature) || {}, old = opts.before ? BEFORE : null;
+  const plain = !moduleIds(w).length && !(w && w.sea);
+  const isMax = opts.mode === 'max' || String(opts.style || '').split('+').includes('max');
+  const r10 = !old && !isMax && !opts.b28; // round 10's parts: level 10 in its normal mode (max is measured apart; lab: b28 = level 10 without them)
   // Module games with any part of next on: the offer and endgame pieces by capability (modCaps).
   const port = !next.fk && next.rootf && (opts.modport ?? ROOT_MODPORT) ? modCaps(w) : null;
   const fkMods = opts.fkMods !== undefined ? !!opts.fkMods && fkModulesOk(w) : !!(port && port.fk);
@@ -198,10 +201,18 @@ export function nextOptions(opts, w, temperature) {
     winOffer: opts.winoffer ?? (next.fk || (port && port.offers) ? ROOT_WINOFFER : 0), // offers per turn of a player trade that completes a winning line this turn (index.js winOffer; 0 = off)
     selfOffer: opts.selfoffer ?? (next.fk || (port && port.offers) ? ROOT_SELFOFFER : 0), // default mode: offers a turn, screened ones first, then the best for me alone (index.js bestOffer; 0 = the persona's one screened offer)
     offerWork: opts.offerwork ?? 0, // lab (owN: N hundred): plain-search positions after which no further default-mode offer is searched in a decision (0 = no cap)
-    humanOffers: opts.humanoffers ?? ROOT_HUMANOFFERS, // the cap on those offers when any other seat is a person (each holds the table up to ~13 s)
+    humanOffers: opts.humanoffers ?? ROOT_HUMANOFFERS[isMax ? 'max' : old ? 'low' : 'top'], // the cap on those offers when any other seat is a person (each holds the table up to ~13 s)
+    humanSelfOnly: old ? 1 : ROOT_HUMANOFFERS.max, // how many of them may be offers a player like me would refuse
     pickAns: opts.pickans ?? (old ? 0 : ROOT_PICKANS), // default mode: how much more than its margin a trade must gain when I answer an offer
     offerRank: opts.offerrank ?? (old ? old.offerrank : ROOT_OFFERRANK), // default-mode offers ordered by the chance of a taker times my gain (index.js bestOffer, pTake; 0 = off)
     offerRepeat: opts.offerrepeat ?? 0, // 1: an offer may be made again the next turn
+    learn: plain ? opts.learn ?? (r10 ? ROOT_LEARN : 0) : 0, // these four: the base game only (lab: lrn, oor, lct, dscN)
+    offerOrder: plain ? opts.offerorder ?? (r10 ? ROOT_OFFERORDER : 0) : 0,
+    learnCounter: plain ? opts.learncounter ?? (r10 ? ROOT_LEARNCOUNTER : 0) : 0,
+    discards: plain ? opts.discards ?? (r10 ? ROOT_DISCARDS : 0) : 0,
+    roadKeep: plain ? opts.roadkeep ?? (r10 && !!ROOT_ROADKEEP) : false,
+    atOnce: plain && !old ? opts.atonce ?? (r10 ? ROOT_ATONCE : 0) : 0, // these two: the base game at level 10 only, levels 1 to 9 make one offer at a time (lab: atN, wtsN)
+    waits: plain && !old ? opts.waits ?? (r10 ? ROOT_WAITS : 0) : 0,
     pHold: opts.phold ?? ROOT_PHOLD, // lab: a partner may hold the cards I ask for at this chance, not only by expected counts (index.js mayHold; 0 = off; lab: hpN, N percent)
     shipTerm: opts.shipterm ?? (!!ROOT_SHIPTERM && !old), // Seafaring: building a ship gets the road's root corrections (rootTerm; lab: shp)
     shipBias: opts.shipbias ?? (old ? 0 : ROOT_SHIPBIAS), // Seafaring: added to building a ship in the forecast move choice, and my best ship is always compared (lab: shbN)
@@ -238,7 +249,7 @@ export const ROOT_CAP = 0.03859082613157916; // no move's score moves by more th
 export const ROOT_WINTURN = 6; // a forced win on my turn (winturn.js): the longest line looked for, in builds (0 = off)
 export const ROOT_WINOFFER = 7; // when cards from a player complete a winning line this turn, offer that trade, up to this many offers a turn (index.js winOffer; 0 = off; 3 before 12/25 01:00)
 export const ROOT_SELFOFFER = 5; // default mode (3 before 12/25 06:30): up to this many offers a turn: those a player like me would take first, else the best for me alone; none repeated the next turn (index.js bestOffer); 0 = off: one screened offer a turn
-export const ROOT_HUMANOFFERS = 2; // default-mode offers a turn when a person sits at the table (bots answer at once; people take up to 6 s + 3 s grace each)
+export const ROOT_HUMANOFFERS = { max: 5, top: 4, low: 3 }; // default-mode offers a turn when a person sits at the table (each takes them up to 10 s + 3 s grace), for the max bot, level 10 and levels 1 to 9: many offers tire people. 2 before 12/26; 5 against 2: +4.5 ±0.8 at people-like tables, +5.5 ±1.2 against varied bots
 // Gold for cards as SamBot's own move (modsim.js): wagons, keeping ROOT_WGOLD_KEEP gold for tolls, and raids.
 // Round 9 idea I, vs 3 hard bots, 4,000 boards each: wagons +22.4 ±1.7 (keep 2; keep 0 +9.2, keep 4 and 6 worse), raids +3.9 ±1.4. 1 = on at level 10.
 export const ROOT_WGOLD = 1, ROOT_WGOLD_KEEP = 2, ROOT_RGOLD = 1;
@@ -259,6 +270,14 @@ export const ROOT_WINGET = 3; // the most cards such an offer asks for (1 before
 export const ROOT_WINSTEAL = 0.2; // a steal that may complete a winning line this turn (index.js winAfter): play a knight for it from this chance; 0 = off
 export const ROOT_PICKANS = 0; // the asker uses the cards at once, so an answer must gain this much more win chance than my margin (0 = off)
 export const ROOT_OFFERRANK = 3; // offers ordered by the chance that somebody takes them times my gain: 1 = the partner is a bot, 2 = a person, 3 = the mean of both (index.js pTake, pTakePerson; 0 = by my gain)
+// Round 10, the base game only (no module, no Seafaring), at level 10 in its normal mode. All together, with ROOT_ROADKEEP, against level 10
+// before them at 4 offers a turn: people +0.7 ±0.3 (40,000 boards), 3 hard +2.9 ±1.1, itself +1.8 ±1.3, varied +3.3 ±1.4 (6,000 each).
+export const ROOT_LEARN = 1; // 1: who takes an offer by a chance per player, learned from the answers in this game (takes.js), in place of pTake and pTakePerson
+export const ROOT_OFFERORDER = 1; // 1: offers in the best order for all the offers left this turn, dearest first, not the best single one (index.js inOrder)
+export const ROOT_LEARNCOUNTER = 1; // 1: my counteroffers use the learned chance too (needs ROOT_LEARN)
+export const ROOT_ATONCE = 2; // 2: up to two offers go up together, before anybody answers, and are settled together (index.js bestOffer, settleOpen); 1: one at a time, counted in waits; 0 = off
+export const ROOT_WAITS = 2; // N: at most N times a turn (waits) such offers go up; 0 = as many as ROOT_SELFOFFER. With people at the table: index.js HUMAN_WAITS
+export const ROOT_DISCARDS = 8; // N: whole discards are compared, the best N by the forecast as well, not card by card (index.js discardWhole)
 export const ROOT_ROBTOT = true; // base game only (forecast.js fkModel)
 export const ROOT_PHOLD = 0; // default-mode and win offers (index.js mayHold): ask a partner whose tracked counts are fractional when P(they hold the cards) >= this (0 = off: expected counts >= the cards)
 export const ROOT_RELFIX = 0; // 5-8 players (features.js): bit 1 = discard exposure for seats 4+ places from the roller (was the lowest), bit 2 = turn_rel3 for them too (0 = off)
@@ -358,10 +377,17 @@ export function rootTerm(T, S, act) {
 }
 /** bias(act): what is added to a move's score at the root: the card bonus and, with bot.resid, the corrections. */
 const PROGRESS = new Set(['roadBuilding', 'yearOfPlenty', 'monopoly']);
-function rootBias(bot, w) {
+// Round 10 (idea L): no paid road with the wood or brick of a settlement I can place now. The forecast has no
+// Longest Road, so road first looks like two points for ever and settlement first like none.
+// Pairs on new boards: pool +0.5 ±0.3, 3 hard +0.4 ±0.2, people +0.1 ±0.1, itself +0.8 ±0.3, nobody trades +0.8 ±0.4. Base game.
+export const ROOT_ROADKEEP = 1;
+const isSettle = ([, m]) => m.act.type === 'build' && m.act.kind === 'settlement';
+const roadBreaks = (bot, w, scored) => bot.roadKeep && scored.some(isSettle) && w.hand.wood > 0 && w.hand.brick > 0 && w.hand.wool > 0 && w.hand.grain > 0 && (w.hand.wood < 2 || w.hand.brick < 2);
+
+function rootBias(bot, w, keep) {
   const devBias = bot.devBias, pb = bot.playBias || 0; // lab (opts.playbias): a bonus for playing a progress card (oracle: holding them is the largest card regret)
   const sb = isIslands(w) ? bot.shipBias || 0 : 0; // Seafaring, islands map: the win model undervalues ships (ROOT_SHIPBIAS)
-  const base = (act) => (devBias && act.type === 'buyDev' ? devBias : 0) + (pb && act.type === 'playDev' && PROGRESS.has(act.card) ? pb : 0) + (sb && act.type === 'build' && act.kind === 'ship' ? sb : 0);
+  const base = (act) => (keep && act.type === 'build' && act.kind === 'road' ? -10 : 0) + (devBias && act.type === 'buyDev' ? devBias : 0) + (pb && act.type === 'playDev' && PROGRESS.has(act.card) ? pb : 0) + (sb && act.type === 'build' && act.kind === 'ship' ? sb : 0);
   if (!bot.resid || !w.awards) return base;
   const S = rootSituation(w), a = bot.resid, cap = bot.residCap;
   S.shipTerm = !!bot.shipTerm;
@@ -387,11 +413,13 @@ export function forecastPick(bot, w, scored) {
     const e = scored.slice().sort((a, b) => b[0] - a[0]).slice(bot.rootK).find(isShip);
     if (e) top.push(e);
   }
+  const keep = roadBreaks(bot, w, scored);
+  if (keep && !top.some(isSettle)) top.push(scored.slice().sort((a, b) => b[0] - a[0]).find(isSettle));
   if (top.length < 2) return null;
   if (bot.roadGate || bot.onePly) return roadGatePick(bot, w, top);
-  if (bot.race && bot.fast === true) { const m = racePick(bot, w, top); if (m !== undefined) return m; }
+  if (bot.race && bot.fast === true) { const m = racePick(bot, w, top, keep); if (m !== undefined) return m; }
   let best = null, bv = -Infinity;
-  const bias = rootBias(bot, w);
+  const bias = rootBias(bot, w, keep);
   for (const [v, m] of top) {
     const end = m.act.type === 'endTurn';
     const outs = end ? [[w, 1]] : m.outs();
@@ -520,9 +548,9 @@ const mixed = []; // per-sample values of a move with several outcomes, one arra
  * samples gets exactly the score forecastPick gives it. undefined: a position
  * the kernel does not model (forecastPick then runs the plain way).
  */
-function racePick(bot, w, top) {
+function racePick(bot, w, top, keep) {
   const S = bot.rootSamples, mix = bot.rootMix;
-  const bias = rootBias(bot, w);
+  const bias = rootBias(bot, w, keep);
   const cands = top.map(([v, m], i) => ({ v, m, i, bias: bias(m.act) }));
   for (const c of cands) c.prior = (1 - mix) * c.v + c.bias; // the score without the forecast
   cands.sort((a, b) => b.prior - a.prior || a.i - b.i);

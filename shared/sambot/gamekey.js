@@ -9,6 +9,17 @@
 // through. Two games on the same fixed map with the same names and colours
 // can only be told apart by a game id.
 
+// The bot's memories hold a limited number of games. A full one drops the entries unused for longest, never
+// all of them: until 12/26 they were emptied, and games being played lost their card counts and refused offers.
+/** map's entry for key, now the most recently used; undefined if there is none. */
+export function recall(map, key) {
+  const v = map.get(key);
+  if (v !== undefined) { map.delete(key); map.set(key, v); }
+  return v;
+}
+/** Make room for one more entry. */
+export function makeRoom(map, max) { while (map.size >= max) map.delete(map.keys().next().value); }
+
 const coarse = new Map(); // names|colours|geometry|harbours -> [{ id, sigs }]
 let nextId = 1;
 
@@ -32,9 +43,9 @@ function fingerprint(view, b) {
     b.hexes.map((h) => `${h.q},${h.r}`).join(';'),
     (b.harbors || []).map((h) => `${h.type}${h.ratio}@${h.edge}`).join(';'),
   ].join('|');
-  let list = coarse.get(head);
+  let list = recall(coarse, head);
   if (!list) {
-    if (coarse.size > 300) coarse.clear();
+    makeRoom(coarse, 300);
     coarse.set(head, (list = []));
   }
   const sigs = b.hexes.map(hexSig);

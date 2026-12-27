@@ -16,9 +16,11 @@ import { timeLimit } from '../timers.js';
 import * as R from '../rules.js';
 import { LEVELS, SUGGESTED, MODEL } from './weights.js';
 import { MODEL_BEFORE } from './weights-before.js';
-import { trackHands, idleTurns, TRACK_COM, TRACK_MODS, TRACK_FIX } from './tracker.js';
+import { trackHands, idleTurns, expectedHand, TRACK_COM, TRACK_MODS, TRACK_FIX } from './tracker.js';
 import { tradeGain, tradeReasons, ensureHas } from './trade.js';
 import { searchFast, scoreMoves, settleFast, noteCheck, workBudget, fastStats } from './fast.js';
+import { rollout } from './forecast.js';
+import { takesFor, takesReset, takeFacts, takeChance, noteOffer, noteAnswers, closeAsks, learnAsk } from './takes.js';
 import { nextOptions, forecastPick, setupByFinal, openingDetail, robberPick } from './next.js';
 import { ROOT_RVIN } from './next.js';
 import { riversInner } from './modsim.js';
@@ -39,7 +41,7 @@ import {
   playRoadBuilding, robberTo, victimsAt, discard, handOf, canPay, handSize, addCards,
 } from './sim.js';
 import { winNowGain, winNowChance } from './winnow.js';
-import { gameKey, resetGameKeys } from './gamekey.js';
+import { gameKey, resetGameKeys, recall, makeRoom } from './gamekey.js';
 
 export { LEVELS as SAM_LEVELS, SUGGESTED as SAM_SUGGESTED };
 export const SAM_MODEL_VERSION = MODEL.version;
@@ -69,8 +71,8 @@ function overActive(view, p) {
   // would end the bot's turn right after a human took ~40 s to answer.
   if (view.trade) return false;
   const key = `${gameKey(view)}:${p}:${view.turn}:${view.paired ? 1 : 0}`;
-  if (!turnActs.has(key)) { if (turnActs.size > 500) turnActs.clear(); turnActs.set(key, 0); }
-  const n = turnActs.get(key) + 1;
+  const n = (recall(turnActs, key) || 0) + 1;
+  if (n === 1) makeRoom(turnActs, 500);
   turnActs.set(key, n);
   return n > 60;
 }
@@ -343,8 +345,8 @@ function boardKey(w) {
 }
 function memFor(w) {
   const key = `${boardKey(w)}:${w.you}:${w.turn}`;
-  if (!offerMemory.has(key)) {
-    if (offerMemory.size > 500) offerMemory.clear();
+  if (!recall(offerMemory, key)) {
+    makeRoom(offerMemory, 500);
     offerMemory.set(key, { made: new Set(), opened: new Map() });
   }
   return offerMemory.get(key);
@@ -412,15 +414,23 @@ function bestCounter(bot, w, t, gainOf) {
   const w0 = ensureHas(w, from, t.give);
   const wq = asSeat(w0, from);
   const st = bot.skill ? answerStyle(w, me, from, bot.sk) : { scale: 0.006, grudge: 1 };
-  let best = null;
+  const L = bot.learnCounter > 0 ? bot.takes : null; // the chance as learned from this player's answers (takes.js)
+  let best = null, can = null;
   for (const c of counterCandidates(w, t)) {
     if (bankBeats(w, c.give, c.get)) continue;
     if (!canPay(w0.est[from], c.get)) continue; // they must be able to pay what I ask
     if (handsWin(bot, w0, from, c.get, c.give)) continue;
     const theirs = tradeUtility(bot, wq, me, playerTrade(wq, from, me, c.get, c.give), dflt);
     if (theirs == null) continue;
-    const P = sigmoid((theirs - dflt.margin) / st.scale) * st.grudge;
-    if (P < 0.25) continue;
+    let P;
+    if (L) {
+      can = can || openBuilds(w0, from);
+      P = takeChance(L, from, takeFacts(w0, from, can, c.give, c.get, theirs, dflt.margin, pTakePerson(w0, from, can, c.give, c.get), expectedHand(bot.view, me, from)));
+      if (P < 0.05) continue;
+    } else {
+      P = sigmoid((theirs - dflt.margin) / st.scale) * st.grudge;
+      if (P < 0.25) continue;
+    }
     const g = gainOf(playerTrade(w0, from, me, c.get, c.give), c);
     if (g == null || g <= bot.persona.margin + (bot.max ? 0 : bot.pickAns)) continue;
     if (!best || P * g > best.ev) best = { c, ev: P * g, P, g };
@@ -496,25 +506,36 @@ function personaAdjust(bot, w, partner, after) {
 // People at the table: each offer holds them up to TRADE_ANSWER_MS + TRADE_GRACE_MS (now about 13 s),
 // and the bot's builds come after its offers, so a long offer run can meet the turn clock. With a person
 // present: at most HUMAN_TURN_OFFERS offers a turn of any kind, and no more than fit in OFFER_TIME_SHARE
-// of the main-phase timer (fast preset, 60 s: 2 offers; normal, 120 s: 4; relaxed or off: 4).
-const HUMAN_TURN_OFFERS = 4;
-const OFFER_TIME_SHARE = 0.5;
+// of the main-phase timer (fast preset, 60 s: 2 offers; else 4, and 5 for the max bot, whose players expect to wait).
+const HUMAN_TURN_OFFERS = 5;
+const OFFER_TIME_SHARE = 0.55;
 const OFFER_MS = TRADE_ANSWER_MS + TRADE_GRACE_MS;
-function humanTurnOffers(w) {
+// With bot.atOnce the table waits once for two offers, so the clock limits the waits, not the offers.
+const HUMAN_WAITS = { max: 3, top: 2 };
+const humanMost = (bot) => (bot.max ? HUMAN_TURN_OFFERS : HUMAN_TURN_OFFERS - 1);
+function humanTurnOffers(w, bot) { // offers a turn; waits with bot.atOnce
+  const most = bot.atOnce > 1 ? HUMAN_WAITS[bot.max ? 'max' : 'top'] : humanMost(bot), share = bot.max ? OFFER_TIME_SHARE : 0.5;
   const lim = w.phase === 'main' ? timeLimit(w, (w.config && w.config.timer) || 'normal') : null;
-  return lim ? Math.max(1, Math.min(HUMAN_TURN_OFFERS, Math.floor(OFFER_TIME_SHARE * lim / OFFER_MS))) : HUMAN_TURN_OFFERS;
+  return lim ? Math.max(1, Math.min(most, Math.floor(share * lim / OFFER_MS))) : most;
 }
 const peopleAt = (w) => w.players.some((p, q) => q !== w.you && p && p.isBot === false);
 const offersThisTurn = (w) => (w.turnFlags && w.turnFlags.offers) || 0;
-const paceFull = (w) => offersThisTurn(w) >= OFFER_CAP || (peopleAt(w) && offersThisTurn(w) >= humanTurnOffers(w));
+// Waits this turn: from memory, and at least what the engine's count of offers implies (after a restart).
+const waitsThisTurn = (w, bot) => Math.max(memFor(w).waits || 0, Math.ceil(offersThisTurn(w) / bot.atOnce));
+function paceFull(w, bot) {
+  const n = offersThisTurn(w);
+  if (n >= OFFER_CAP) return true;
+  if (!peopleAt(w)) return false;
+  return bot.atOnce > 1 ? n >= humanMost(bot) || waitsThisTurn(w, bot) >= humanTurnOffers(w, bot) : n >= humanTurnOffers(w, bot);
+}
 
 // Offers I made in my last turn with offers (bot.selfOffer): not made again the next turn.
 const offerHist = new Map(); // game and seat -> { turn, now: Set, before: Set } of offer keys
 function histFor(w) {
   const key = `${boardKey(w)}:${w.you}`;
-  let h = offerHist.get(key);
+  let h = recall(offerHist, key);
   if (!h) {
-    if (offerHist.size > 500) offerHist.clear();
+    makeRoom(offerHist, 500);
     offerHist.set(key, h = { turn: w.turn, now: new Set(), before: new Set() });
   }
   if (h.turn !== w.turn) { h.before = h.now; h.now = new Set(); h.turn = w.turn; }
@@ -582,23 +603,18 @@ function pTakePerson(w, q, can, give, get) {
   return 1 / (1 + Math.exp(-x));
 }
 
-function bestOffer(bot, w, bestWithout) {
-  const mem = memFor(w);
-  // bot.selfOffer (next.js ROOT_SELFOFFER): up to that many offers a turn; those a player like me
-  // would take first, then, when none of them pays, the best for me alone; none made again the next turn.
-  // At a table with people, each offer holds them up to about 13 s (10 s to answer, 3 s grace): fewer offers there.
-  const people = peopleAt(w);
-  const self = Math.min(bot.selfOffer || 0, people ? bot.humanOffers ?? 2 : Infinity), hist = self ? histFor(w) : null;
-  if (mem.made.size >= (self || bot.maxOffers)) return null;
-  if (paceFull(w)) return null; // the engine takes no more this turn (win offers count too), or people have waited enough
-  const me = w.you;
+/**
+ * Every offer that pays for me with somebody who can pay it, best first: { u: my gain, after, q, ok, o, P: the
+ * chance that somebody takes it }. skip(key): offers left out.
+ */
+function screenOffers(bot, w, { self, rank, skip }) {
+  const me = w.you, L = self ? bot.takes : null;
   const defaultPersona = PERSONA('default');
   const screened = [], seats = [], open = [];
-  const rank = !!self && bot.offerRank > 0; // by the chance of a taker times my gain
   for (const o of candidateOffers(w.hand)) {
     if (bankBeats(w, o.give, o.get)) continue;
-    if (mem.made.has(offerKey(o)) || (mem.winMade && mem.winMade.has(offerKey(o))) || (hist && !(bot.offerRepeat && !people) && hist.before.has(offerKey(o)))) continue;
-    let best = null, no = 1; // no: the chance that nobody takes it
+    if (skip && skip(offerKey(o))) continue;
+    let best = null, no = 1, bp = -1; // no: the chance that nobody takes it; bp: the best partner's chance times my gain
     for (let q = 0; q < w.players.length; q++) {
       if (q === me || refuses(bot, w, q) || !mayHold(bot, w, q, o.get)) continue;
       // Would they take it? Ask a default-persona judge sitting in their seat.
@@ -608,26 +624,100 @@ function bestOffer(bot, w, bestWithout) {
       if (!self && !ok) continue;
       const after = playerTrade(w, me, q, o.give, o.get);
       const u = tradeUtility(bot, w, q, after);
-      if (rank && u != null && u > bot.persona.margin) {
-        const can = open[q] || (open[q] = openBuilds(w, q));
+      if (u == null || !(u > bot.persona.margin)) continue;
+      if (rank || L) {
+        const can = open[q] || (open[q] = rank ? openBuilds(w, q) : []);
+        if (L) { // the chance learned from this player's answers (takes.js)
+          const p = takeChance(L, q, takeFacts(w, q, can, o.give, o.get, theirs, defaultPersona.margin, pTakePerson(w, q, can, o.give, o.get), expectedHand(bot.view, me, q)));
+          no *= 1 - p;
+          if (p * u > bp) { bp = p * u; best = { u, after, q, ok }; }
+          continue;
+        }
         const pb = Math.max(ok ? TAKE_OK : 0, pTake(w, q, can, o.give, o.get)); // 1: a bot; 2: a person; 3: the mean of both, for a partner I do not know
         no *= 1 - (bot.offerRank === 1 ? pb : bot.offerRank === 2 ? pTakePerson(w, q, can, o.give, o.get) : 0.5 * (pb + pTakePerson(w, q, can, o.give, o.get)));
       }
-      if (u != null && u > bot.persona.margin && (!best || (ok && !best.ok) || (ok === best.ok && u > best.u))) best = { u, after, q, ok };
+      if (!best || (ok && !best.ok) || (ok === best.ok && u > best.u)) best = { u, after, q, ok };
     }
     if (best) screened.push({ ...best, o, P: 1 - no });
   }
-  screened.sort(rank ? (a, b) => b.P * b.u - a.P * a.u : (a, b) => b.u - a.u);
-  let pick = null, pv = bestWithout + bot.persona.margin;
+  return screened.sort(rank ? (a, b) => b.P * b.u - a.P * a.u : (a, b) => b.u - a.u);
+}
+
+// What an offer's screening depends on in my turn: after a refusal nothing of it has changed, and the offers
+// screened then are used again (index.js screenedOnce). The board changes only with my pieces and cards.
+const positionKey = (w) => JSON.stringify([w.turn, w.robber, w.deckCount, w.awards, w.turnFlags && w.turnFlags.devPlayed, w.vpTotal, w.bank, w.hand, w.est, w.hidden,
+  (w.dev || []).map((c) => [c.type, c.turn < w.turn]), w.players.map((p) => [p.handCount, p.vp, p.roadLen, p.soldiers, p.devCount, p.piecesLeft])]);
+/** screenOffers for bot.learn and bot.offerOrder: once per position, so its chances are those of before the first refusal there. */
+function screenedOnce(bot, w, how) {
+  const T = bot.offers, key = positionKey(w);
+  if (!T.memo || T.memo.key !== key) T.memo = { key, list: screenOffers(bot, w, how) };
+  return T.memo.list;
+}
+
+/**
+ * bot.offerOrder: which offer first, when a refusal still leaves the others of this turn. A better deal loses
+ * nothing by being asked first, so the offers go dearest first; which of them are worth one of the `left`
+ * offers comes from the last to the first: f[i][j] is the best win chance with offers i and on and j left.
+ * With bot.atOnce the two dearest of that set go up together: with the best of what is accepted taken, two at
+ * once are worth what the same two in turn are. Returns [first, second or undefined], or null.
+ */
+function inOrder(bot, w, list, left, bestWithout) {
+  const l = [];
+  for (const s of list) {
+    if (s.v === undefined) s.v = search(bot, s.after, bot.depth - 1) + (personaAdjust(bot, w, s.q, s.after) || 0);
+    if (s.v > bestWithout + bot.persona.margin) l.push({ s, p: Math.min(0.98, s.P * (bot.offerOrder || 1)), v: s.v });
+  }
+  if (!l.length) return null;
+  l.sort((a, b) => b.v - a.v);
+  let next = new Array(left + 1).fill(bestWithout);
+  const take = [];
+  for (let i = l.length - 1; i >= 0; i--) {
+    const f = [bestWithout];
+    take[i] = [false];
+    for (let j = 1; j <= left; j++) {
+      const a = next[j], b = l[i].p * l[i].v + (1 - l[i].p) * next[j - 1];
+      f[j] = Math.max(a, b); take[i][j] = b > a;
+    }
+    next = f;
+  }
+  const i = take.findIndex((t) => t[left]);
+  if (i < 0) return null;
+  const k = bot.atOnce > 1 && left > 1 ? take.findIndex((t, j) => j > i && t[left - 1]) : -1;
+  return [l[i].s, k < 0 ? undefined : l[k].s];
+}
+
+function bestOffer(bot, w, bestWithout) {
+  const mem = memFor(w);
+  // bot.selfOffer (next.js ROOT_SELFOFFER): up to that many offers a turn; those a player like me
+  // would take first, then, when none of them pays, the best for me alone; none made again the next turn.
+  // At a table with people, each offer holds them up to about 13 s (10 s to answer, 3 s grace): a cap there too.
+  const people = peopleAt(w);
+  const self = Math.min(bot.selfOffer || 0, people ? bot.humanOffers ?? 2 : Infinity), hist = self ? histFor(w) : null;
+  // bot.atOnce: the limit is on waits (bot.waits), each for up to that many offers; with people, paceFull's.
+  const waits = !(self && bot.atOnce) ? 0 : people && bot.atOnce > 1 ? humanTurnOffers(w, bot) : bot.waits || self;
+  if (waits && !(people && bot.atOnce > 1) ? (mem.rounds || 0) >= waits : mem.made.size >= (self || bot.maxOffers)) return null;
+  if (paceFull(w, bot)) return null; // the engine takes no more this turn (win offers count too), or people have waited enough
+  const rank = !!self && bot.offerRank > 0; // by the chance of a taker times my gain
+  const skip = (key) => mem.made.has(key) || (mem.winMade && mem.winMade.has(key)) || (hist && !(bot.offerRepeat && !people) && hist.before.has(key));
+  const once = self && bot.offers; // bot.learn, bot.offerOrder
+  const screened = once ? screenedOnce(bot, w, { self, rank }).filter((s) => !skip(offerKey(s.o))) : screenOffers(bot, w, { self, rank, skip });
+  let pick = null, pick2 = null, pv = bestWithout + bot.persona.margin;
   // With bot.selfOffer, offers a player like me would take come first; the others only when none of those pays.
-  const selfOnly = people && (mem.selfOnly || 0) >= 1 ? [] : screened.filter((x) => !x.ok); // with people: one offer a turn that only I would take
+  const selfOnly = people && (mem.selfOnly || 0) >= bot.humanSelfOnly ? [] : screened.filter((x) => !x.ok); // with people: a cap on offers that only I would take
   // In the plain search (module games) each offer's search values about a thousand positions: with
   // bot.offerWork, no further offer is searched once they have used that many (the kernel's games: no effect).
   const p0 = fastStats.plain;
-  if (rank) {
+  if (rank && (bot.offerOrder > 0 || bot.atOnce > 1)) {
+    const list = screened.filter((s) => s.ok || !people || (mem.selfOnly || 0) < bot.humanSelfOnly).slice(0, RANK_TRIES);
+    const left = !waits ? Math.min(self - mem.made.size, (people ? Math.min(OFFER_CAP, humanTurnOffers(w, bot)) : OFFER_CAP) - offersThisTurn(w))
+      : people && bot.atOnce > 1 ? Math.min(bot.atOnce * (waits - waitsThisTurn(w, bot)), humanMost(bot) - offersThisTurn(w), self - mem.made.size)
+        : Math.min(bot.atOnce * (waits - (mem.rounds || 0)), OFFER_CAP - offersThisTurn(w));
+    const s = inOrder(bot, w, list, left, bestWithout);
+    if (s) { pick = s[0].o; if (s[1]) pick2 = s[1].o; }
+  } else if (rank) {
     let be = 0, k = 0;
     for (const s of screened) {
-      if (!s.ok && people && (mem.selfOnly || 0) >= 1) continue; // with people: as below
+      if (!s.ok && people && (mem.selfOnly || 0) >= bot.humanSelfOnly) continue; // with people: as below
       if (k++ >= RANK_TRIES || (bot.offerWork > 0 && fastStats.plain - p0 > bot.offerWork)) break;
       const v = search(bot, s.after, bot.depth - 1) + (personaAdjust(bot, w, s.q, s.after) || 0);
       const e = s.P * (v - bestWithout);
@@ -644,8 +734,150 @@ function bestOffer(bot, w, bestWithout) {
   if (!pick) return null;
   mem.made.add(offerKey(pick));
   if (hist) hist.now.add(offerKey(pick));
-  if (self && !screened.some((x) => x.o === pick && x.ok)) mem.selfOnly = (mem.selfOnly || 0) + 1;
+  const alone = (o) => (self && !screened.some((x) => x.o === o && x.ok) ? 1 : 0); // only I would take it
+  mem.selfOnly = (mem.selfOnly || 0) + alone(pick);
+  if (waits) {
+    startWait(w, mem);
+    mem.rounds = (mem.rounds || 0) + 1;
+    if (pick2) {
+      mem.made.add(offerKey(pick2));
+      if (hist) hist.now.add(offerKey(pick2));
+      mem.selfOnly += alone(pick2);
+      mem.next = { first: pick, give: pick2.give, get: pick2.get, alone: alone(pick2) };
+    }
+  }
   return { type: 'offerTrade', give: pick.give, get: pick.get };
+}
+
+// ---------------------------------------------------------------- two offers open at once (bot.atOnce)
+/** Offers go up and the table starts to wait: one wait, however many they are. */
+function startWait(w, mem) {
+  mem.waits = (mem.waits || 0) + 1;
+  mem.sent = { ...w.hand }; // to see later whether a deal was made since
+  mem.next = null;
+}
+const ownOpen = (w) => (Array.isArray(w.trades) ? w.trades : w.trade ? [w.trade] : []).filter((t) => t.from === w.you);
+const sameCards = (a, b) => RES.every((r) => ((a && a[r]) || 0) === ((b && b[r]) || 0));
+const samePair = (a, b) => sameCards(a.give, b.give) && sameCards(a.get, b.get);
+
+/**
+ * How a deal with q is judged: { base: what it must beat, worth(from, q, give, get): { v, adj, after } or null }.
+ * adj: what of v a second deal after this one keeps on top of its own value.
+ */
+function dealJudge(bot, w) {
+  const me = w.you;
+  const barred = (from, q, give, get) => refuses(bot, from, q) || !canPay(from.hand, give) || bankBeats(from, give, get)
+    || (bot.winNowV === 2 && handsWin(bot, ensureHas(from, q, get), q, get, give));
+  if (bot.max) { // by the gain now and over the next rounds, as maxSettle
+    const follow = (x) => search(bot, x, bot.depth - 1);
+    return { base: bot.persona.margin, worth(from, q, give, get) {
+      if (barred(from, q, give, get)) return null;
+      const g = tradeGain(bot, from, me, q, give, get, { rounds: bot.forecast, mix: bot.mix, follow, seed: w.turn });
+      return { v: g.gain, adj: g.gain, after: g.after };
+    } };
+  }
+  return { base: search(bot, w, bot.depth - 1) + bot.persona.margin, worth(from, q, give, get) { // as settleOffer
+    if (barred(from, q, give, get)) return null;
+    const after = playerTrade(ensureHas(from, q, get), me, q, give, get), adj = personaAdjust(bot, from, q, after);
+    return adj == null ? null : { v: search(bot, after, bot.depth - 1) + adj, adj, after };
+  } };
+}
+
+/**
+ * The second offer of a pair, chosen with the first: up it goes, before the first is settled. The caller may ask
+ * me only after somebody has answered the first; then it goes up unless the first is taken or it pays no more.
+ */
+function secondOffer(bot, w) {
+  const mem = memFor(w), n = mem.next, open = ownOpen(w);
+  if (!n) return null;
+  mem.next = null;
+  const t = open[0], said = t ? Object.values(t.responses || {}) : [];
+  let go = bot.atOnce > 1 && open.length === 1 && samePair(t, n.first) && canPay(w.hand, n.give) && offersThisTurn(w) < OFFER_CAP && !said.includes('accept');
+  if (go && said.length) {
+    const J = dealJudge(bot, w);
+    go = w.players.some((_, q) => { if (q === w.you || !mayHold(bot, w, q, n.get)) return false; const d = J.worth(w, q, n.give, n.get); return !!d && d.v > J.base; });
+  }
+  if (go) {
+    if (n.parts) noteParts(accFor(w), n.parts);
+    return { type: 'offerTrade', give: n.give, get: n.get };
+  }
+  const key = offerKey(n); // never made: it may still be
+  mem.made.delete(key);
+  if (bot.selfOffer) histFor(w).now.delete(key);
+  mem.selfOnly = (mem.selfOnly || 0) - n.alone;
+  return null;
+}
+/** Lab (web/play.mjs): seat p has just made an offer, and its second one is to go up before anybody answers. */
+export function samSecond(view, p) {
+  const mem = offerMemory.get(`${boardKey(view)}:${p}:${view.turn}`);
+  return !!(mem && mem.next);
+}
+
+/**
+ * bot.atOnce: up to two offers of mine are open. The best deal on the table is taken once its offer is answered
+ * and nothing still open could beat it, counting what a second deal adds after it. The other offer is then
+ * judged again from the new hand: kept open, taken, or withdrawn. People have one clock for both offers.
+ */
+function settleOpen(bot, w) {
+  const me = w.you, mem = memFor(w), os = ownOpen(w), now = Date.now();
+  const since = Math.min(now, ...os.map((t) => mem.opened.get(t.id) ?? now)); // the pair's clock: that of the first offer
+  for (const t of os) if (!mem.opened.has(t.id)) mem.opened.set(t.id, since);
+  const waited = now - since, deals = [];
+  os.forEach((t, i) => {
+    for (let q = 0; q < w.players.length; q++) {
+      const a = q === me ? null : t.responses[q];
+      if (a !== 'accept' && !(a === 'counter' && t.counters && resOnly(t.counters[q]))) continue;
+      const terms = a === 'counter' ? t.counters[q] : t; // a counter is stored in my terms
+      if (canPay(w.hand, terms.give)) deals.push({ i, q, give: terms.give, get: terms.get });
+    }
+  });
+  const take = (d) => { if (bot.takes) closeAsks(bot.takes); return { type: 'confirmTrade', with: d.q, id: os[d.i].id }; };
+  if (bot.winOffer && deals.length) { // it wins: take it now
+    const rates = ratesOf(w, me), budget = { n: WIN_WORK };
+    for (const d of deals) if (winLine({ ...w, hand: addCards(addCards(w.hand, d.give, -1), d.get) }, rates, bot.winTurn, budget)) return take(d);
+  }
+  // Bots answer on the next tick; people get a few seconds (less once someone has said yes), as in settleOffer.
+  const patience = deals.length ? WAIT_MS / 2 : WAIT_MS;
+  const owing = os.map((t) => w.players.map((_, q) => q).filter((q) => q !== me && (!t.to || t.to.includes(q)) && !t.responses[q]));
+  const open = owing.map((l) => (l.some((q) => w.players[q].isBot) ? waited < 4 * WAIT_MS : l.length > 0 && waited < patience));
+  const dealt = !!mem.sent && !sameCards(w.hand, mem.sent); // since these offers went up
+  if (!deals.length && !dealt && open.includes(true)) return { type: 'wait' };
+  const J = dealJudge(bot, w);
+  let top = null;
+  for (const d of deals) {
+    const x = J.worth(w, d.q, d.give, d.get);
+    if (!x || !(x.v > J.base)) continue;
+    d.best = x.v;
+    for (const e of deals) { // both deals, one after the other
+      if (e.i === d.i) continue;
+      const y = J.worth(x.after, e.q, e.give, e.get);
+      if (y) d.best = Math.max(d.best, y.v + x.adj);
+    }
+    if (!top || d.best > top.best) top = d;
+  }
+  const could = (i, seats) => seats.reduce((m, q) => { const x = J.worth(w, q, os[i].give, os[i].get); return x ? Math.max(m, x.v) : m; }, -Infinity); // the best that offer i may still bring
+  // now: a deal was made and the offer no longer helps, so there is no answer to wait for (the caller holds other withdrawals while people may change theirs)
+  const withdraw = (i, useless) => (useless && peopleAt(w) ? { type: 'cancelTrade', id: os[i].id, now: true } : { type: 'cancelTrade', id: os[i].id });
+  let wait = false;
+  for (let i = 0; i < os.length; i++) {
+    if (!open[i]) continue;
+    if (top ? top.i === i : !dealt) { wait = true; continue; }
+    if (could(i, owing[i]) > (top ? top.best : J.base)) wait = true;
+    else if (!top) return withdraw(i, true);
+  }
+  if (wait) return { type: 'wait' };
+  if (top) return take(top);
+  return withdraw(0, dealt && peopleAt(w) && !(could(0, w.players.map((_, q) => q).filter((q) => q !== me)) > J.base));
+}
+
+/** bot.learn: my offer as each player who can pay it will weigh it, kept until the answers are in (takes.js). */
+function noteAsked(bot, w, o, second = false) {
+  const me = w.you, d = PERSONA('default');
+  noteOffer(bot.takes, w.turn, offerKey(o), w.players.map((_, q) => {
+    if (q === me || !canPay(w.est[q] || {}, o.get)) return null;
+    const wq = asSeat(w, q), can = openBuilds(w, q);
+    return takeFacts(w, q, can, o.give, o.get, tradeUtility(bot, wq, me, playerTrade(wq, me, q, o.give, o.get), d), d.margin, pTakePerson(w, q, can, o.give, o.get), expectedHand(bot.view, me, q));
+  }), undefined, second);
 }
 
 // When one card from another player completes a winning line this turn (winturn.js winTrades), offer
@@ -655,7 +887,7 @@ function bestOffer(bot, w, bestWithout) {
 function winOffer(bot, w) {
   const mem = memFor(w);
   if ((mem.win || 0) >= bot.winOffer) return null; // bot.winOffer: such offers per turn
-  if (paceFull(w)) return null; // the engine takes no more this turn, or people have waited enough
+  if (paceFull(w, bot)) return null; // the engine takes no more this turn, or people have waited enough
   const rates = ratesOf(w, w.you);
   for (const o of winTrades(w, rates, bot.winTurn, { n: 2 * WIN_WORK }, bot.winGet)) {
     const key = offerKey(o);
@@ -663,6 +895,7 @@ function winOffer(bot, w) {
     if (!w.players.some((_, q) => q !== w.you && mayHold(bot, w, q, o.get))) continue; // somebody may hold the card
     mem.win = (mem.win || 0) + 1;
     (mem.winMade = mem.winMade || new Set()).add(key);
+    if (bot.atOnce) startWait(w, mem);
     return { type: 'offerTrade', give: o.give, get: o.get };
   }
   return null;
@@ -726,7 +959,7 @@ function answerOffer(bot, w) {
 const accMemory = new Map(); // game/seat -> { [partner]: { pred, took } }: how often they take my offers vs predicted
 function accFor(w) {
   const key = `${boardKey(w)}:${w.you}`;
-  if (!accMemory.has(key)) { if (accMemory.size > 500) accMemory.clear(); accMemory.set(key, { seen: new Set() }); }
+  if (!recall(accMemory, key)) { makeRoom(accMemory, 500); accMemory.set(key, { seen: new Set() }); }
   return accMemory.get(key);
 }
 /** Partner's observed willingness relative to what I predicted (1 = as predicted). */
@@ -745,7 +978,7 @@ function maxCandidates(hand) {
 function maxOffer(bot, w) {
   const mem = memFor(w);
   if (mem.made.size >= bot.maxOffers) return null;
-  if (paceFull(w)) return null; // the engine takes no more this turn, or people have waited enough
+  if (paceFull(w, bot)) return null; // the engine takes no more this turn, or people have waited enough
   const me = w.you;
   const acc = accFor(w);
   const v0 = value(bot, w, false);
@@ -773,18 +1006,30 @@ function maxOffer(bot, w) {
   }
   cands.sort((a, b) => b.ev - a.ev);
   const follow = (x) => search(bot, x, bot.depth - 1);
-  let pick = null, pev = bot.persona.margin;
+  let pick = null, pev = bot.persona.margin, pick2 = null, pev2 = pev; // bot.atOnce: the second best goes up with it
   for (const c of cands.slice(0, 4)) {
     const top = [...c.parts].sort((a, b) => b.P * b.quick - a.P * a.quick).slice(0, 2);
     for (const x of top) x.gain = tradeGain(bot, w, me, x.q, c.o.give, c.o.get, { rounds: bot.forecast, mix: bot.mix, follow, seed: w.turn }).gain;
     const ev = expectedBest(top.filter((x) => x.gain > 0), (x) => x.gain);
-    if (ev > pev) { pev = ev; pick = c; }
+    if (ev > pev) { pick2 = pick; pev2 = pev; pev = ev; pick = c; } else if (ev > pev2) { pev2 = ev; pick2 = c; }
   }
   if (!pick) return null;
   mem.made.add(pick.key);
-  for (const x of pick.parts) { acc[x.q] = acc[x.q] || { pred: 0, took: 0 }; acc[x.q].pred += x.P; }
+  noteParts(acc, pick.parts);
+  if (bot.atOnce) {
+    startWait(w, mem);
+    mem.rounds = (mem.rounds || 0) + 1;
+    const left = Math.min(bot.maxOffers - mem.made.size, (peopleAt(w) ? humanMost(bot) : OFFER_CAP) - offersThisTurn(w) - 1);
+    if (bot.atOnce > 1 && pick2 && left > 0) {
+      mem.made.add(pick2.key);
+      mem.next = { first: pick.o, give: pick2.o.give, get: pick2.o.get, alone: 0, parts: pick2.parts };
+    }
+  }
   return { type: 'offerTrade', give: pick.o.give, get: pick.o.get };
 }
+
+/** An offer goes up: how often I expect each partner to take it. */
+function noteParts(acc, parts) { for (const x of parts) { acc[x.q] = acc[x.q] || { pred: 0, took: 0 }; acc[x.q].pred += x.P; } }
 
 /** Expected gain from the best taker, takers answering independently with chance P. */
 function expectedBest(parts, gainOf) {
@@ -793,8 +1038,7 @@ function expectedBest(parts, gainOf) {
   return ev;
 }
 
-function maxSettle(bot, w) {
-  const t = w.trade, me = w.you;
+function noteTook(w, t) { // who took this offer of mine, each answer once
   const acc = accFor(w);
   for (const q in t.responses) {
     const k = `${t.id}:${q}`;
@@ -803,6 +1047,11 @@ function maxSettle(bot, w) {
     acc[q] = acc[q] || { pred: 0, took: 0 };
     if (t.responses[q] === 'accept') acc[q].took++;
   }
+}
+
+function maxSettle(bot, w) {
+  const t = w.trade, me = w.you;
+  noteTook(w, t);
   const mem = memFor(w);
   if (!mem.opened.has(t.id)) mem.opened.set(t.id, Date.now());
   const waited = Date.now() - mem.opened.get(t.id);
@@ -1061,7 +1310,33 @@ function spareCommodity(bot, w, x) {
   for (const c in KN_TRACKS) { const lvl = imp[KN_TRACKS[c]] || 0, spare = (x.hand[c] || 0) - (city && lvl < 5 ? lvl + 1 : 0); if (spare > most) { most = spare; best = c; } }
   return best;
 }
+/**
+ * bot.discards: every whole discard of n cards by the win model, the best few by the forecast as well (as
+ * next.js robberPick), where discardCards gives up one card at a time.
+ */
+function discardWhole(bot, w, n) {
+  const me = w.you, all = [], pickFrom = (i, left, cards) => {
+    const have = w.hand[RES[i]] || 0;
+    if (i === RES.length - 1) {
+      if (left > have) return;
+      const c = left ? { ...cards, [RES[i]]: left } : cards, x = discard(w, me, c);
+      all.push({ c, x, v: value(bot, x) });
+      return;
+    }
+    for (let k = 0; k <= Math.min(have, left); k++) pickFrom(i + 1, left - k, k ? { ...cards, [RES[i]]: k } : cards);
+  };
+  pickFrom(0, n, {});
+  const mix = bot.rootMix;
+  let best = null, bv = -Infinity, v2 = -Infinity;
+  for (const d of all.sort((a, b) => b.v - a.v).slice(0, bot.discards)) {
+    const v = (1 - mix) * d.v + mix * rollout(bot, d.x, { rounds: bot.rootRounds, samples: bot.rootSamples, seed: w.turn, buildNow: w.current === me }).value;
+    if (v > bv) { v2 = bv; bv = v; best = d.c; } else if (v > v2) v2 = v;
+  }
+  if (best) noteGap(bot, bv, v2);
+  return best && { type: 'discard', cards: best };
+}
 function discardCards(bot, w, n) {
+  if (bot.discards > 0 && bot.rootRounds > 0) { const a = discardWhole(bot, w, n); if (a) return a; }
   let x = w;
   const out = {};
   for (let k = 0; k < n; k++) {
@@ -1092,11 +1367,11 @@ function discardCards(bot, w, n) {
 
 /**
  * Forget every game in this module's own memory (the turn guard, offers made,
- * partners' acceptance records). These three are keyed by the board's first
+ * partners' acceptance records, what was learned of who takes offers). These are keyed by the board's first
  * hexes, the seat and the turn, not by the game, so tools that replay one
  * board many times in one process call this between games.
  */
-export function samReset() { turnActs.clear(); offerMemory.clear(); accMemory.clear(); resetGameKeys(); }
+export function samReset() { turnActs.clear(); offerMemory.clear(); offerHist.clear(); accMemory.clear(); takesReset(); resetGameKeys(); }
 
 /** Opening spots for seat p, best first: [[score, vertex]] by the general model. For research tools. */
 export function samOpeningScores(view, p, opts = {}) {
@@ -1196,7 +1471,15 @@ export function samAction(view, p, opts = {}) {
       if (!bot.windowOwn || !view.pending || view.pending.order[view.pending.idx] !== p) return undefined;
       return windowTurn(bot, w);
     case 'main': {
-      const t = view.trade;
+      const t = view.trade, own = mine && !!t && t.from === p;
+      if (bot.selfOffer > 0 && (bot.learn > 0 || bot.offerOrder > 0 || bot.atOnce > 1)) { // what is remembered of my offers in this game (takes.js)
+        bot.offers = takesFor(`${boardKey(w)}:${p}`);
+        if (!mine) bot.offers.memo = null;
+        if (bot.learn > 0) {
+          bot.takes = bot.offers;
+          if (own) for (const x of ownOpen(w)) noteAnswers(bot.takes, w, x, offerKey(x)); else learnAsk(bot.takes);
+        }
+      }
       if (!mine) {
         if (!t || t.from === p || (t.to && !t.to.includes(p)) || t.responses[p]) return undefined;
         if (!bot.trade) return { type: 'respondTrade', accept: false };
@@ -1204,9 +1487,16 @@ export function samAction(view, p, opts = {}) {
         if (!resOnly(t)) return { type: 'respondTrade', accept: false };
         return bot.max ? maxAnswer(bot, w) : answerOffer(bot, w);
       }
-      if (t && t.from === p) return bot.max ? maxSettle(bot, w) : settleOffer(bot, w);
+      if (bot.atOnce > 1) {
+        const o = secondOffer(bot, w); // chosen with the first one: it goes up before anything is settled
+        if (o) { if (bot.takes) noteAsked(bot, w, o, true); return o; }
+        if (own) { if (bot.max) for (const x of ownOpen(w)) noteTook(w, x); return settleOpen(bot, w); }
+      }
+      if (own) return bot.max ? maxSettle(bot, w) : settleOffer(bot, w);
       if (view.pending) return undefined;
-      return myTurn(bot, w);
+      const a = myTurn(bot, w);
+      if (bot.takes && a && a.type === 'offerTrade') noteAsked(bot, w, a);
+      return a;
     }
     default:
       return undefined;

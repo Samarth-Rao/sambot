@@ -5,6 +5,6 @@
   "license": "GPL-3.0-only",
   "engines": { "node": ">=20" },
   "scripts": {
-    "test": "node test/sambot.test.js && node test/sambot-variants.test.js"
+    "test": "node test/sambot.test.js && node test/sambot-variants.test.js && node test/sambot-learner.test.js && node test/sambot-pairs.test.js && node test/sambot-memory.test.js"
   }
 }
