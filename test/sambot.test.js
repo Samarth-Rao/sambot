@@ -37,6 +37,7 @@ function play(specs, seed, check) {
   let errors = 0, guard = 0, offers = 0;
   while (s.phase !== 'over' && s.turn < 600 && guard++ < 100000) {
     for (const p of whoMustAct(s)) {
+      if (!whoMustAct(s).includes(p)) continue; // settled by a move a moment ago (a deal closes an offer others had yet to answer)
       const v = viewFor(s, p);
       let a = specs[p] === 'sam' ? samAction(v, p, { level: 10 }) : specs[p] === 'max' ? samAction(v, p, { mode: 'max', skill: true }) : botAction(v, p, specs[p]);
       if (a === undefined) a = botAction(v, p, 'hard');
